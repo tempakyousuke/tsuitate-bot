@@ -1,0 +1,310 @@
+{
+  "name": "scratch8wbook2-v1-game10-trial76",
+  "source_model": "rl_scratch8wbook2_v1",
+  "match_seed": 2026120401,
+  "game": 10,
+  "trial": 76,
+  "attempts": [
+    {
+      "usi": "2g2f",
+      "accepted": true
+    },
+    {
+      "usi": "8b5b",
+      "accepted": true
+    },
+    {
+      "usi": "3g3f",
+      "accepted": true
+    },
+    {
+      "usi": "5c5d",
+      "accepted": true
+    },
+    {
+      "usi": "2f2e",
+      "accepted": true
+    },
+    {
+      "usi": "5d5e",
+      "accepted": true
+    },
+    {
+      "usi": "2i3g",
+      "accepted": true
+    },
+    {
+      "usi": "6a6b",
+      "accepted": true
+    },
+    {
+      "usi": "5i6h",
+      "accepted": true
+    },
+    {
+      "usi": "5b5d",
+      "accepted": true
+    },
+    {
+      "usi": "7g7f",
+      "accepted": true
+    },
+    {
+      "usi": "7c7d",
+      "accepted": true
+    },
+    {
+      "usi": "8h6f",
+      "accepted": true
+    },
+    {
+      "usi": "8a7c",
+      "accepted": true
+    },
+    {
+      "usi": "2e2d",
+      "accepted": true
+    },
+    {
+      "usi": "3c3d",
+      "accepted": true
+    },
+    {
+      "usi": "2d2c+",
+      "accepted": true
+    },
+    {
+      "usi": "4a3b",
+      "accepted": true
+    },
+    {
+      "usi": "P*2b",
+      "accepted": false
+    },
+    {
+      "usi": "2c2b",
+      "accepted": true
+    },
+    {
+      "usi": "3a2b",
+      "accepted": true
+    },
+    {
+      "usi": "2h2b+",
+      "accepted": true
+    },
+    {
+      "usi": "3b2b",
+      "accepted": true
+    },
+    {
+      "usi": "P*2c",
+      "accepted": true
+    },
+    {
+      "usi": "2b2c",
+      "accepted": true
+    },
+    {
+      "usi": "6h7h",
+      "accepted": true
+    },
+    {
+      "usi": "P*2h",
+      "accepted": true
+    },
+    {
+      "usi": "8g8f",
+      "accepted": true
+    },
+    {
+      "usi": "2h2i+",
+      "accepted": true
+    },
+    {
+      "usi": "7h8g",
+      "accepted": true
+    },
+    {
+      "usi": "2i3i",
+      "accepted": true
+    },
+    {
+      "usi": "4i3i",
+      "accepted": true
+    },
+    {
+      "usi": "7c6e",
+      "accepted": true
+    },
+    {
+      "usi": "3i4h",
+      "accepted": true
+    },
+    {
+      "usi": "5e5f",
+      "accepted": true
+    },
+    {
+      "usi": "P*2b",
+      "accepted": true
+    },
+    {
+      "usi": "5f5g+",
+      "accepted": true
+    },
+    {
+      "usi": "4h5g",
+      "accepted": true
+    },
+    {
+      "usi": "6e5g+",
+      "accepted": true
+    },
+    {
+      "usi": "6f5g",
+      "accepted": true
+    },
+    {
+      "usi": "5d5g+",
+      "accepted": true
+    },
+    {
+      "usi": "P*5c",
+      "accepted": true
+    },
+    {
+      "usi": "5g7g",
+      "accepted": false
+    },
+    {
+      "usi": "5g5f",
+      "accepted": true
+    },
+    {
+      "usi": "5c5b+",
+      "accepted": true
+    },
+    {
+      "usi": "5a5b",
+      "accepted": true
+    },
+    {
+      "usi": "3g4e",
+      "accepted": true
+    },
+    {
+      "usi": "B*6i",
+      "accepted": false
+    },
+    {
+      "usi": "S*5h",
+      "accepted": true
+    },
+    {
+      "usi": "B*3a",
+      "accepted": true
+    },
+    {
+      "usi": "5h6i",
+      "accepted": true
+    },
+    {
+      "usi": "N*5d",
+      "accepted": true
+    },
+    {
+      "usi": "6i7h+",
+      "accepted": true
+    },
+    {
+      "usi": "S*5a",
+      "accepted": true
+    },
+    {
+      "usi": "B*9h",
+      "accepted": true
+    },
+    {
+      "usi": "7i7h",
+      "accepted": false
+    },
+    {
+      "usi": "7i8h",
+      "accepted": false
+    },
+    {
+      "usi": "7f7e",
+      "accepted": false
+    },
+    {
+      "usi": "8i7g",
+      "accepted": false
+    },
+    {
+      "usi": "9i9h",
+      "accepted": true
+    },
+    {
+      "usi": "G*8h",
+      "accepted": true
+    },
+    {
+      "usi": "7i7h",
+      "accepted": false
+    },
+    {
+      "usi": "7i8h",
+      "accepted": true
+    },
+    {
+      "usi": "R*6h",
+      "accepted": true
+    },
+    {
+      "usi": "3a4b+",
+      "accepted": true
+    },
+    {
+      "usi": "6b5c",
+      "accepted": false
+    },
+    {
+      "usi": "5b6a",
+      "accepted": true
+    },
+    {
+      "usi": "5d6b+",
+      "accepted": true
+    },
+    {
+      "usi": "7a6b",
+      "accepted": true
+    },
+    {
+      "usi": "4e5c+",
+      "accepted": true
+    },
+    {
+      "usi": "G*8h",
+      "accepted": false
+    },
+    {
+      "usi": "7h8h",
+      "accepted": true
+    },
+    {
+      "usi": "8g8h",
+      "accepted": false
+    },
+    {
+      "usi": "8g9f",
+      "accepted": true
+    },
+    {
+      "usi": "S*8g",
+      "accepted": true
+    }
+  ],
+  "target": "G*5b"
+}
