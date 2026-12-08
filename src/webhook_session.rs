@@ -1048,6 +1048,11 @@ fn opponent_foul_count(
     Ok(start.saturating_sub(cur))
 }
 
+/// webhook 版と Socket.IO 版の一致の検査（審判で1局を進めて手番ごとに突き合わせる）
+#[cfg(test)]
+#[path = "webhook_parity_tests.rs"]
+mod webhook_parity;
+
 #[cfg(test)]
 mod tests {
     use super::*;

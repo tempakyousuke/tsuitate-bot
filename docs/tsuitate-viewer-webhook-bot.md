@@ -116,6 +116,14 @@ strategy.rs/NN特徴量にモジュール横断でハードコードされてお
 - `webhook_csa.rs` — CSA⇔内部表現の変換。`parse_csa_move` が7文字固定のCSAを
   パースし、`usi_move_to_csa` が自分の選んだUSI手を送信用CSAへ変換する
   （盤上移動の駒種は「移動前の自駒配置」から解決する）
+- `webhook_parity_tests.rs`（テストだけ）— **webhook 版と Socket.IO 版の一致の検査**（2026-12-08）。
+  審判で1局を進め（相手の席は反則・駒取りを混ぜた乱数）、bot の席の手番ごとに審判の真実から dispatcher と
+  同じ形のリクエスト（伏せ字・差分・反則の成り手は `wasPromotion: false`）を作って `choose_move` に通し、
+  同じ戦略に審判の視界とログを `client.rs` と同じ形で渡したものと、視界・観測ログ・反則済みの手・
+  方策ネットの入力（v8）・行動マスク・選んだ手を突き合わせる。ついたてランダム（途中の手数から始まる初回
+  リクエスト）の版もある。選び直し（`choose_avoiding_deduced_illegal`）が働いた手番だけは手が違ってよい。
+  CI ではフィクスチャの小さいネットで回し、本番の重みは
+  `cargo test --release --lib webhook_parity -- --ignored --nocapture`（rl_distill8_v1、約2分）
 - `webhook_session.rs` — ply履歴から `ObservationLog`/`GameModel`/`PlayerView`
   を組み立て、gameIdごとに `Box<dyn Strategy>` をメモリ上にキャッシュする。
   標準の `game.param`（初期盤面・昇格段・反則上限・千日手手数・try rule）以外は
