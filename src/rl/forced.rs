@@ -420,10 +420,21 @@ impl<S: crate::strategy::Strategy + ?Sized> ForcedOpening<S> {
         if self.stopped {
             return None;
         }
+        let color = view.your_color;
         let mut played = 0u32;
         for e in log.events() {
             match e {
-                Observation::MyMove { captured: None, .. } => played += 1,
+                Observation::MyMove { captured: None, usi, .. } => {
+                    // 自分の手がラインどおりでなければ抜ける（ついたてランダムのようにサーバーが序盤を
+                    // 指した対局・ラインを知らない誰かが指した履歴から作り直した戦略）。包みが自分で
+                    // 指した手はラインどおりなので、従来の使い方では挙動は変わらない
+                    let expected = self.plan.line.get(played as usize).and_then(|&a| decode_usi(a, color));
+                    if expected.as_deref() != Some(usi.as_str()) {
+                        self.stopped = true;
+                        return None;
+                    }
+                    played += 1;
+                }
                 Observation::MyMove { captured: Some(_), .. }
                 | Observation::OpponentMoved { captured_my_piece_at: Some(_), .. }
                 | Observation::Check { .. }
@@ -434,7 +445,6 @@ impl<S: crate::strategy::Strategy + ?Sized> ForcedOpening<S> {
                 Observation::OpponentMoved { .. } | Observation::OpponentFoul { .. } => {}
             }
         }
-        let color = view.your_color;
         let next = self
             .plan
             .line
@@ -696,6 +706,34 @@ mod tests {
         assert_eq!(s_calls.get(), 1, "先手の中の戦略は接触の後の1回だけ呼ばれる");
         assert_eq!(g_calls.get(), 3);
         assert_eq!(sente.name(), "scripted");
+    }
+
+    #[test]
+    fn 自分の手がラインと違う履歴からは強制しない() {
+        use crate::referee::Referee;
+        use crate::strategy::Strategy;
+        // ついたてランダム: サーバーが序盤を指したので、自分の手はラインの1手目と違う
+        let book = ForcedBook::new(&[line(&["2g2f", "2f2e", "2e2d"])], None, 1.0, None, ForcedSides::Sente).unwrap();
+        let [Some(plan), None] = book.plans(0, 0, None) else { panic!("先手だけ強制") };
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut sente = ForcedOpening::new(Box::new(Scripted { moves: vec!["5i4h"], calls: calls.clone() }), plan.clone());
+        let mut referee = Referee::new();
+        referee.step("7g7f", 0);
+        referee.step("3c3d", 0);
+        let view = referee.view(Color::Sente, [0, 0], 0);
+        let usi = sente.choose(&view, referee.log(Color::Sente), referee.foul_tried(Color::Sente)).unwrap();
+        assert_eq!(usi, "5i4h", "ラインの続き（2六歩）ではなく中の戦略の手");
+        assert_eq!(calls.get(), 1);
+
+        // ラインどおりの履歴（自分で指した、またはラインを指した履歴から作り直した）なら続きを指す
+        let mut sente = ForcedOpening::new(Box::new(Scripted { moves: vec!["5i4h"], calls: calls.clone() }), plan);
+        let mut referee = Referee::new();
+        referee.step("2g2f", 0);
+        referee.step("3c3d", 0);
+        let view = referee.view(Color::Sente, [0, 0], 0);
+        let usi = sente.choose(&view, referee.log(Color::Sente), referee.foul_tried(Color::Sente)).unwrap();
+        assert_eq!(usi, "2f2e");
+        assert_eq!(calls.get(), 1, "中の戦略は呼ばれない");
     }
 
     #[test]

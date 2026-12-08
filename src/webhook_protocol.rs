@@ -45,6 +45,14 @@ pub struct BotTurnRequest {
     pub kind: String,
     #[allow(dead_code)]
     pub request_id: String,
+    /// リクエスト先のBotのID（署名済み）。派生Botは Webhook Secret を共有するので、
+    /// 1つのエンドポイントで複数のBotを受けるときはこれで見分ける
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    /// Bot作成ページで設定したBotパラメータ（初回と全履歴復旧でだけ来る）。この bot は使わない
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub bot_params: Option<serde_json::Value>,
     pub game_id: String,
     /// "b" | "w"
     pub color: String,
@@ -106,6 +114,14 @@ pub struct GameInfo {
 pub struct RequiredPlayers {
     pub b: u32,
     pub w: u32,
+}
+
+/// 履歴が足りないときに指し手の代わりに返す本文（HTTP 200）。dispatcher は同じ requestId・gameId・
+/// color・number・ply で、局面0から現在までの全履歴（`basePly` なし、`game` と `botParams` つき）を送り直す。
+/// 受理されるのは1対局・1Botにつき合計3回まで、同一 dispatch 内で1回まで。
+/// **全履歴を受け取った直後にまた求めると投了扱い**なので、全履歴のリクエストには返さないこと
+pub fn request_full_history_body() -> serde_json::Value {
+    serde_json::json!({ "requestFullHistory": true })
 }
 
 /// 終局通知の `type`
@@ -180,6 +196,34 @@ mod tests {
         let p0 = &req.positions["0"];
         assert_eq!(p0.fouls.unwrap().b, 9);
         assert!(p0.last_move.is_none());
+    }
+
+    /// 仕様書（ついたてランダム追加後）の初回リクエストの例: botId・botParams つき
+    #[test]
+    fn parses_first_request_with_bot_id_and_params() {
+        let json = r#"{
+            "type": "your_turn",
+            "botId": "7c1d0e5b9a2f4c3e8d6b1a90",
+            "botParams": { "level": 3 },
+            "requestId": "4f31a682d9c04b55b51aa231:0:b:0",
+            "gameId": "4f31a682d9c04b55b51aa231",
+            "color": "b",
+            "number": 0,
+            "ply": 0,
+            "positions": {
+                "0": {
+                    "sfen": "9/9/9/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+                    "fouls": { "b": 9, "w": 9 },
+                    "times": { "b": 300, "w": 300 },
+                    "byoyomiActive": { "b": false, "w": false }
+                }
+            },
+            "game": { "type": "ついたて", "requiredPlayers": { "b": 1, "w": 1 } }
+        }"#;
+        let req: BotTurnRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.bot_id.as_deref(), Some("7c1d0e5b9a2f4c3e8d6b1a90"));
+        assert_eq!(req.bot_params.as_ref().unwrap()["level"], 3);
+        assert!(req.game.as_ref().unwrap().param.is_none());
     }
 
     /// 差分化後の2回目以降のリクエスト: `type`/`deadlineMs`/`game` が無く、

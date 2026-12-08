@@ -24,6 +24,9 @@
 //!   実戦での「弱く感じる」挙動を後から再現・分析するための診断用）。
 //!   終局通知（`type: game_end`）も同じファイルの末尾に `{"ts", "game_end": ...}` で
 //!   残る。`game_end.param` に相手の手も含む真の棋譜・対局者名・終局理由が入る
+//!
+//! 差分リクエストを手元の履歴に足せないとき（再起動でセッションを失い、永続化からも戻せない等）は、
+//! 指し手の代わりに HTTP 200 の `{"requestFullHistory": true}` を返し、全履歴を送り直させる
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -34,8 +37,10 @@ use tiny_http::{Header, Method, Response, Server};
 
 use tsuitate_bot::strategy;
 use tsuitate_bot::webhook_hmac;
-use tsuitate_bot::webhook_protocol::{BotTurnRequest, GameEndNotice, is_game_end};
-use tsuitate_bot::webhook_session::{SessionStore, choose_move};
+use tsuitate_bot::webhook_protocol::{
+    BotTurnRequest, GameEndNotice, is_game_end, request_full_history_body,
+};
+use tsuitate_bot::webhook_session::{SessionStore, TurnReply, choose_move};
 
 const MAX_BODY_BYTES: u64 = 128 * 1024;
 
@@ -203,7 +208,7 @@ fn handle(
     if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&body)
         && is_game_end(&raw)
     {
-        handle_game_end(request, raw, log_dir);
+        handle_game_end(request, raw, store, log_dir);
         return;
     }
 
@@ -225,9 +230,16 @@ fn handle(
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     let response_json = match &result {
-        Ok(mv) => {
+        Ok(TurnReply::Move(mv)) => {
             println!("[{}] ply={} -> {}", payload.game_id, payload.ply, mv);
             serde_json::json!({ "move": mv })
+        }
+        Ok(TurnReply::RequestFullHistory) => {
+            println!(
+                "[{}] ply={} -> requestFullHistory",
+                payload.game_id, payload.ply
+            );
+            request_full_history_body()
         }
         Err(e) => {
             eprintln!("[{}] ply={} エラー: {e}", payload.game_id, payload.ply);
@@ -238,16 +250,22 @@ fn handle(
         log_raw_request(dir, &payload, &body, &response_json, elapsed_ms);
     }
 
-    match result {
-        Ok(mv) => respond(request, 200, &serde_json::json!({ "move": mv })),
-        Err(e) => respond(request, e.status_code(), &response_json),
-    }
+    let status = match &result {
+        Ok(_) => 200,
+        Err(e) => e.status_code(),
+    };
+    respond(request, status, &response_json);
 }
 
 /// 終局通知（`type: game_end`）を受ける。真の棋譜（`param`）を手番ログと同じ
 /// `<dir>/<gameId>.jsonl` の末尾に `{"ts", "game_end": <生payload>}` の1行で残し、
 /// 仕様どおり本文なしの 204 を返す（再送されないので、ログ失敗でも 204 を返す）
-fn handle_game_end(request: tiny_http::Request, raw: serde_json::Value, log_dir: Option<&str>) {
+fn handle_game_end(
+    request: tiny_http::Request,
+    raw: serde_json::Value,
+    store: &SessionStore,
+    log_dir: Option<&str>,
+) {
     match serde_json::from_value::<GameEndNotice>(raw.clone()) {
         Ok(end) => {
             println!(
@@ -263,6 +281,8 @@ fn handle_game_end(request: tiny_http::Request, raw: serde_json::Value, log_dir:
                 });
                 append_line(&format!("{dir}/{}.jsonl", end.game_id), &line);
             }
+            // 対局は終わったので、メモリのセッションと永続化ファイルを捨てる
+            store.finish_game(&end.game_id);
         }
         Err(e) => eprintln!("game_end の解析に失敗: {e}"),
     }
