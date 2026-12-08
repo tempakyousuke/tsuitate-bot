@@ -26,7 +26,7 @@ use crate::deduce::immobile_opponent_pawns;
 use crate::protocol::{Color, Role};
 use crate::referee::{Referee, StepResult};
 use crate::rl::action::{
-    NUM_ACTIONS, basic_legal_mask, decode_usi, deduced_facts, encode_move, legal_mask_with_version, normalize,
+    MASK_VERSION, NUM_ACTIONS, basic_legal_mask, decode_usi, deduced_facts, encode_move, legal_mask_with_version, normalize,
     square_index,
 };
 use crate::rl::encode::{
@@ -35,16 +35,19 @@ use crate::rl::encode::{
 };
 use crate::shogi::{HAND_ROLES, ShogiMove, parse_usi};
 
+/// 点検するマスクの版の数（添字は版そのもの）。`MASK_VERSION` を上げれば点検も自動で追随する
+const N_MASK: usize = MASK_VERSION as usize + 1;
+
 #[derive(Default, Clone, Debug)]
 struct Tally {
     games: u64,
     decisions: u64,
     in_check: u64,
     /// マスクの版ごと: [真の合法手を落とした件数, 落とした決定点]
-    dropped: [[u64; 2]; 8],
+    dropped: [[u64; 2]; N_MASK],
     /// マスクの版ごと: 候補のうち反則の手・うちマスクが落とした手（王手中 / 王手でない）
     illegal: [[u64; 2]; 2],
-    removed: [[[u64; 2]; 2]; 8],
+    removed: [[[u64; 2]; 2]; N_MASK],
     /// 確定事実の矛盾
     bad_occ: u64,
     bad_block: u64,
@@ -69,7 +72,7 @@ impl Tally {
         self.games += o.games;
         self.decisions += o.decisions;
         self.in_check += o.in_check;
-        for v in 0..8 {
+        for v in 0..N_MASK {
             for k in 0..2 {
                 self.dropped[v][k] += o.dropped[v][k];
                 for c in 0..2 {
@@ -146,7 +149,7 @@ fn play_games(seed: u64, games: u64, eps: f64, players: &[String]) -> Tally {
             let n_illegal = (0..NUM_ACTIONS).filter(|&a| basic[a] && !legal.contains(&a)).count() as u64;
             t.illegal[ck][0] += n_illegal;
             t.illegal[ck][1] += (0..NUM_ACTIONS).filter(|&a| basic[a]).count() as u64;
-            for v in 2..=7u32 {
+            for v in 2..=MASK_VERSION {
                 let mask = legal_mask_with_version(&view, log, tried, v);
                 let lost: Vec<usize> = legal
                     .iter()
@@ -294,7 +297,7 @@ fn 実戦に近い対局で入力とマスクが真の盤面と矛盾しない()
         "候補のうち反則の手: 王手でない {} / {}、王手中 {} / {}",
         t.illegal[0][0], t.illegal[0][1], t.illegal[1][0], t.illegal[1][1]
     );
-    for v in 2..=7 {
+    for v in 2..N_MASK {
         println!(
             "マスク v{v}: 真の合法手を落とした {} 件（{} 決定点）/ 落とした候補 王手でない {}・王手中 {}",
             t.dropped[v][0], t.dropped[v][1], t.removed[v][0][0], t.removed[v][1][0]
