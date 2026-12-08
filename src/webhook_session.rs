@@ -410,13 +410,13 @@ impl SessionStore {
     /// 差分しか無ければ advance が HistoryGap / MissingPosition で拒否する）
     fn restore_session(&self, game_id: &str, my_color: Color) -> Option<GameSession> {
         let path = self.session_file(game_id, my_color)?;
-        let data = fs::read_to_string(&path).ok().or_else(|| {
-            // 更新前の名前で書いた対局（色の検査は下でする）。続きは新しい名前へ書く
-            let legacy = self.legacy_session_file(game_id)?;
-            let data = fs::read_to_string(legacy).ok()?;
-            fs::write(&path, &data).ok()?;
-            Some(data)
-        })?;
+        // 新しい名前が無ければ更新前の名前で書いた対局を読む。旧名は色で分かれていないので、
+        // 新しい名前への写しは色の検査を含む復元が通ってからにする（先に写すと、相手の席の
+        // ファイルや壊れた中身が新しい名前に残り、続きの追記もその後ろに足されてしまう）
+        let (data, from_legacy) = match fs::read_to_string(&path) {
+            Ok(data) => (data, false),
+            Err(_) => (fs::read_to_string(self.legacy_session_file(game_id)?).ok()?, true),
+        };
         let mut session = self.new_session(game_id, my_color).ok()?;
         for line in data.lines().filter(|l| !l.trim().is_empty()) {
             let parsed: PersistedChunk = serde_json::from_str(line).ok()?;
@@ -430,6 +430,10 @@ impl SessionStore {
         }
         if session.processed_ply == 0 || !session.model.consistent() {
             return None;
+        }
+        if from_legacy {
+            // 続きは新しい名前へ追記するので、ここまでの中身を写しておく
+            fs::write(&path, &data).ok()?;
         }
         session.persisted_events = session.log.events().len();
         Some(session)
@@ -1521,6 +1525,40 @@ mod tests {
 
         store2.finish_game("g-legacy");
         assert!(!dir.join("g-legacy.b.jsonl").exists() && !legacy.exists(), "終局で消す");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 旧名のファイルは色で分かれていないので、もう一方の席の復元では使わず、新しい名前へも写さない
+    #[test]
+    fn legacy_file_of_other_seat_is_not_copied() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsuitate-webhook-session-legacy-other-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 先手の席が旧名で書いた永続化ファイル
+        let store = SessionStore::new("heuristic".into()).with_session_dir(Some(dir.clone()));
+        let mut positions = HashMap::new();
+        positions.insert("0".to_string(), initial_entry());
+        let mv0 = choose_move(&store, &request("g-other", "b", 0, positions)).unwrap().into_move();
+        let mut diff = HashMap::new();
+        diff.insert("1".to_string(), move_entry(&mv0, INFO_NONE));
+        diff.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        choose_move(&store, &subsequent_request("g-other", "b", 0, 2, diff, "r2")).unwrap().into_move();
+        let legacy = store.legacy_session_file_for_test("g-other").unwrap();
+        fs::rename(dir.join("g-other.b.jsonl"), &legacy).unwrap();
+
+        // 再起動後、後手の席に差分が届く: 旧名は先手のものなので復元できず、全履歴を求める
+        let store2 = SessionStore::new("heuristic".into()).with_session_dir(Some(dir.clone()));
+        let mut wdiff = HashMap::new();
+        wdiff.insert("4".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        wdiff.insert("5".to_string(), move_entry("+0000ZZ", INFO_NONE));
+        let reply = choose_move(&store2, &subsequent_request("g-other", "w", 3, 5, wdiff, "rw5")).unwrap();
+        assert_eq!(reply, TurnReply::RequestFullHistory);
+        assert!(!dir.join("g-other.w.jsonl").exists(), "先手の中身を後手の名前へ写さない");
+        assert!(legacy.exists(), "先手の席の復元のために旧名は残す");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -823,7 +823,8 @@ mod tests {
         assert!(targets.len() * 2 < all.len(), "対象が多すぎる（{} / {}）: {targets:?}", targets.len(), all.len());
     }
 
-    /// 方策ネットの凍結版はどれも重みのファイル名と sha256 をテンプレートの形で持つ（`check_weights` が引く）
+    /// 定跡を内蔵した凍結版（凍結ファイルに `pub mod forced` を持つ版）は、どれも
+    /// `strategy::make_without_builtin_opening` で定跡を外せる（webhook 版のついたてランダム対応）
     #[test]
     fn 定跡を外せる版は定跡を内蔵した凍結版の全量と一致する() {
         let mut builtin: Vec<&str> =
@@ -834,6 +835,7 @@ mod tests {
         assert_eq!(builtin, listed, "定跡を内蔵した凍結版を足したら strategy::make_without_builtin_opening にも足す");
     }
 
+    /// 方策ネットの凍結版はどれも重みのファイル名と sha256 をテンプレートの形で持つ（`check_weights` が引く）
     #[test]
     fn rl凍結版は重みの場所と_sha256_を持つ() {
         for (_, name, src) in SOURCES.iter().filter(|(_, n, _)| n.starts_with("rl_")) {
