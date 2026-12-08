@@ -36,7 +36,8 @@ use crate::shogi::{
 /// 5 = 直前に王手で逃げた升への戻りを、王手が残ると確認できる場合に除く。
 /// 6 = 打ち歩詰めを否定できる歩打ちの反則からも占有を推定する。
 /// 7 = 飛び駒反則の同方向の先と、移動前から王手になる開き王手仮説を除く。
-pub const MASK_VERSION: u32 = 7;
+/// 8 = 相手が保有し得る駒種の利きで、王手駒候補全体を絞る。
+pub const MASK_VERSION: u32 = 8;
 
 pub const NUM_SQUARES: usize = 81;
 /// 方向×距離 64 ＋ 桂 2
@@ -617,12 +618,21 @@ impl Deduction {
             .iter()
             .find(|p| p.role == Role::King)
             .and_then(|p| parse_usi_square(&p.square))?;
-        let opponent_roles = (mask_version >= 4 && captured_at.is_some())
+        let opponent_roles = (mask_version >= 8 || (mask_version >= 4 && captured_at.is_some()))
             .then(|| possible_opponent_roles(view));
-        let hyps = checker_hyps_on(
+        let mut hyps = checker_hyps_on(
             &own, king, view.your_color, captured_at, mask_version >= 3, opponent_roles.as_deref(),
             mask_version >= 7,
         );
+        if mask_version >= 8 {
+            // 自分が総数を保有する駒種は、相手の王手駒にもなれない（成駒も含む）。
+            // 隣接・桂・飛び駒の全候補を、相手側の向きの利きで検査する。
+            // 遮りはここでは仮定せず、保有可能な駒種が1つでも届けば残す。
+            let roles = opponent_roles.as_deref().expect("v8 has opponent roles");
+            hyps.retain(|h| roles.iter().any(|&role| {
+                role_reaches(role, view.your_color.other(), h.square, king)
+            }));
+        }
         if hyps.is_empty() { None } else { Some((king, hyps)) }
     }
 
@@ -1103,6 +1113,97 @@ mod tests {
 
     fn allowed(view: &PlayerView, log: &ObservationLog, tried: &HashSet<String>, usi: &str) -> bool {
         legal_mask(view, log, tried)[encode_usi(usi, view.your_color).unwrap()]
+    }
+
+    #[test]
+    fn v8_角を全保有する実戦で存在しない角の王手への合駒を除く() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/checker-role-regression.json"
+        )).unwrap();
+        let mut referee = Referee::new();
+        for (i, trial) in fixture["attempts"].as_array().unwrap().iter().enumerate() {
+            let result = referee.step(trial["usi"].as_str().unwrap(), 0);
+            assert_eq!(result, if trial["accepted"].as_bool().unwrap() {
+                StepResult::Accepted
+            } else {
+                StepResult::Foul
+            }, "prior trial {}", i + 1);
+        }
+        let side = referee.to_move();
+        let view = referee.view(side, [0, 0], 0);
+        let log = referee.log(side);
+        let tried = referee.foul_tried(side);
+        assert_eq!(side, Color::Sente);
+        assert!(view.you_in_check);
+        assert!(view.your_pieces.iter().any(|p| p.square == "9f" && p.role == Role::King));
+        assert!(view.your_pieces.iter().any(|p| p.square == "4b" && p.role == Role::Horse));
+        assert_eq!(view.your_hand.get(&Role::Bishop), Some(&1));
+        let target = fixture["target"].as_str().unwrap();
+        let mv = parse_usi(target).unwrap();
+        let action = encode_usi(target, side).unwrap();
+        assert!(!referee.position().is_legal(&mv));
+        assert!(legal_mask_with_version(&view, log, tried, 7)[action]);
+        assert!(!legal_mask(&view, log, tried)[action]);
+        assert!(deduce(&view, log, tried).rules_out(target, &mv));
+        let checker = parse_usi_square("4a").unwrap();
+        assert!(Deduction::checker_hyps(&view, None, 7).unwrap().1
+            .iter().any(|h| h.square == checker));
+        assert!(!Deduction::checker_hyps(&view, None, 8).unwrap().1
+            .iter().any(|h| h.square == checker));
+    }
+
+    #[test]
+    fn v8_角や馬が残り得るときは先後とも合法な合駒を残す() {
+        use crate::selfplay::StartState;
+        use crate::shogi::{Piece, Position};
+        for side in [Color::Sente, Color::Gote] {
+            for checker_role in [Role::Bishop, Role::Horse] {
+                let square = |usi: &str| {
+                    let c = parse_usi_square(usi).unwrap();
+                    if side == Color::Sente { c }
+                    else { Coord { file: 10 - c.file, rank: 10 - c.rank } }
+                };
+                let mut pos = Position::empty(side);
+                for (usi, color, role) in [
+                    ("9f", side, Role::King), ("4b", side, Role::Horse),
+                    ("1a", side.other(), Role::King), ("4a", side.other(), checker_role),
+                ] {
+                    pos.set(square(usi), Some(Piece { color, role }));
+                }
+                pos.set_hand(side, Role::Gold, 1);
+                assert!(pos.in_check(side));
+                let target = make_usi_drop(Role::Gold, square("5b")).unwrap();
+                assert!(pos.is_legal(&parse_usi(&target).unwrap()));
+                let mut referee = Referee::from_start(StartState {
+                    pos, logs: Default::default(), fouls: [0, 0], plies: 0,
+                });
+                let view = referee.view(side, [0, 0], 0);
+                assert!(allowed(&view, referee.log(side), referee.foul_tried(side), &target));
+                assert_eq!(referee.step(&target, 0), StepResult::Accepted);
+            }
+        }
+    }
+
+    #[test]
+    fn v8_飛車と角が尽きたとき遠い縦王手候補は相手の香の向きで絞る() {
+        let hand = [(Role::Rook, 2), (Role::Bishop, 2)];
+        for side in [Color::Sente, Color::Gote] {
+            let board = if side == Color::Sente {
+                "9/9/9/9/4K4/9/9/9/9"
+            } else {
+                "9/9/9/9/4k4/9/9/9/9"
+            };
+            let view = view_from_sfen(board, side, &hand);
+            let roles = possible_opponent_roles(&view);
+            for role in [Role::Rook, Role::Dragon, Role::Bishop, Role::Horse] {
+                assert!(!roles.contains(&role));
+            }
+            let hyps = Deduction::checker_hyps(&view, None, 8).unwrap().1;
+            let allowed_sq = if side == Color::Sente { "5a" } else { "5i" };
+            let forbidden_sq = if side == Color::Sente { "5i" } else { "5a" };
+            assert!(hyps.iter().any(|h| h.square == parse_usi_square(allowed_sq).unwrap()));
+            assert!(!hyps.iter().any(|h| h.square == parse_usi_square(forbidden_sq).unwrap()));
+        }
     }
 
     #[test]
