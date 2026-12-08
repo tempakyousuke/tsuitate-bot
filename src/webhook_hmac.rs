@@ -2,7 +2,8 @@
 //!
 //! 仕様（tsuitate-sample-bot README「HMAC検証手順」）:
 //! `timestamp + "." + rawBody` に対する HMAC-SHA256 を `sha256={hex}` 形式で
-//! `X-Tsuitate-Signature` と比較する。タイムスタンプが許容秒数以上ずれていれば拒否。
+//! `X-Tsuitate-Signature` と定数時間で比較する（`Mac::verify_slice`）。タイムスタンプが
+//! 許容秒数以上ずれていれば拒否。
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,7 +31,8 @@ pub fn verify(
     let Ok(request_time) = timestamp.parse::<i64>() else {
         return false;
     };
-    if (now_unix - request_time).abs() > tolerance_secs {
+    // 仕様は「現在時刻から5分以上ずれているリクエストを拒否」なので、ちょうど許容秒数のずれも拒否する
+    if (now_unix - request_time).abs() >= tolerance_secs {
         return false;
     }
     let Some(sig_hex) = signature.strip_prefix("sha256=") else {
@@ -107,6 +109,10 @@ mod tests {
         let ts = "1000";
         let sig = sign(secret, ts, body);
         assert!(!verify(secret, ts, &sig, body, 300, 1301));
+        // ちょうど5分のずれも拒否（「5分以上ずれている」）。未来側も同じ
+        assert!(!verify(secret, ts, &sig, body, 300, 1300));
+        assert!(!verify(secret, ts, &sig, body, 300, 700));
+        assert!(verify(secret, ts, &sig, body, 300, 1299));
     }
 
     #[test]

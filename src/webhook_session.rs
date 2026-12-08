@@ -11,7 +11,17 @@
 //! 復旧は初回リクエスト以外では不可能になったため、`TSUITATE_WEBHOOK_SESSION_DIR`
 //! を設定すると観測イベント列をディスクへ追記し、プロセス再起動・TTL掃除の後も
 //! そこから復元する（戦略は復元ログからprewarmで作り直す）。復元も効かない
-//! 履歴ギャップ（`basePly` > 保持済みply）は409で拒否する。
+//! 履歴ギャップ（`basePly` > 保持済みply、差分が読めない）は、指し手の代わりに
+//! `{"requestFullHistory": true}` を返して dispatcher に全履歴を送り直させる（2026-12 の仕様追加）。
+//!
+//! **ついたてランダム**（サーバーが序盤を自動で指す）では、初回リクエストが自動の序盤の後の手数から
+//! 始まり、履歴に自分の手として自動で指された手も入る。履歴の自分の手は `lastMove` で全部開示されるので、
+//! 観測ログはふつうの対局と同じく `advance` で作れる（＝内部の盤面を履歴どおりに強制的に進める）。
+//! 違うのは戦略で、序盤の定跡（`TSUITATE_OPEN_BOOK` の包みと、凍結版が内蔵する定跡）は
+//! 「自分が何手指したか」でラインの続きを決めるので、自分が指していない手が履歴にあると、
+//! ラインと違う局面にラインの続きを指してしまう。そこで、戦略が手を選ぶ前の履歴にもう自分の手がある
+//! セッションは、内蔵の定跡を外した戦略（`strategy::make_without_builtin_opening`）で作り直す
+//! （包みの方は自分の手がラインと違えば自分で抜ける）。
 //!
 //! sfen は使わない: 各plyの `lastMove`(CSA)/`lastInfo`/`lastCapture`/
 //! `wasPromotion` から直接 `Observation` イベントを組み立てられるため、
@@ -70,10 +80,6 @@ pub enum SessionError {
     UnsupportedGameParameters,
     InconsistentHistory,
     StaleRequest,
-    /// 差分リクエストの `basePly` が保持済みのplyより先を指している
-    /// （前回リクエストの取りこぼし・復元不能なキャッシュ喪失）。
-    /// 手元の状態では差分を適用できず、リトライでも治らない
-    HistoryGap { have: u32, base: u32 },
     NoLegalMove,
     ResponseEncodingFailed,
 }
@@ -87,9 +93,6 @@ impl fmt::Display for SessionError {
             SessionError::UnsupportedGameParameters => write!(f, "unsupported_game_parameters"),
             SessionError::InconsistentHistory => write!(f, "inconsistent_history"),
             SessionError::StaleRequest => write!(f, "stale_request"),
-            SessionError::HistoryGap { have, base } => {
-                write!(f, "history_gap: have={have} base={base}")
-            }
             SessionError::UnknownStrategy(name) => write!(f, "unknown_strategy: {name}"),
             SessionError::InvalidColor(c) => write!(f, "invalid_color: {c}"),
             SessionError::MissingPosition(ply) => write!(f, "missing_position: {ply}"),
@@ -115,9 +118,29 @@ impl SessionError {
             | SessionError::MissingPosition(_)
             | SessionError::MissingLastMove(_)
             | SessionError::InvalidLastMove { .. } => 400,
-            SessionError::StaleRequest | SessionError::HistoryGap { .. } => 409,
+            SessionError::StaleRequest => 409,
             SessionError::UnknownStrategy(_) | SessionError::ResponseEncodingFailed => 500,
             SessionError::NoLegalMove => 422,
+        }
+    }
+}
+
+/// `your_turn` への応答
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnReply {
+    /// 指し手（CSA）
+    Move(String),
+    /// 手元の履歴では差分を適用できないので、全履歴の再送を求める
+    /// （`webhook_protocol::request_full_history_body`）
+    RequestFullHistory,
+}
+
+impl TurnReply {
+    #[cfg(test)]
+    fn into_move(self) -> String {
+        match self {
+            TurnReply::Move(mv) => mv,
+            TurnReply::RequestFullHistory => panic!("指し手ではなく全履歴の要求が返った"),
         }
     }
 }
@@ -142,6 +165,9 @@ struct GameSession {
     /// 古い再送でセッションを過去へ巻き戻さないことも目的とする。
     request_cache: HashMap<String, String>,
     request_cache_order: VecDeque<String>,
+    /// 戦略を履歴に合わせて選び直したか（最初の着手の前に1回だけ。
+    /// 自分の手がもう履歴にあれば内蔵の定跡を外した戦略にする）
+    opening_settled: bool,
 }
 
 impl GameSession {
@@ -162,7 +188,16 @@ impl GameSession {
             persisted_events: 0,
             request_cache: HashMap::new(),
             request_cache_order: VecDeque::new(),
+            opening_settled: false,
         }
+    }
+
+    /// 自分の手（受理・反則とも）がもう観測ログにあるか
+    fn has_own_moves(&self) -> bool {
+        self.log
+            .events()
+            .iter()
+            .any(|e| matches!(e, Observation::MyMove { .. } | Observation::MyFoul { .. }))
     }
 
     /// 永続化ファイルから復元した観測イベントを1件適用する。
@@ -224,28 +259,113 @@ impl SessionStore {
 
     /// 対局ごとのセッションを作る（序盤の強制があれば戦略を包む）
     fn new_session(&self, game_id: &str, my_color: Color) -> Result<GameSession, SessionError> {
-        let inner = strategy::make(&self.strategy_name)
-            .ok_or_else(|| SessionError::UnknownStrategy(self.strategy_name.clone()))?;
-        let wrapped =
-            crate::rl::forced::wrap_for_game(inner, self.opening_book.as_ref(), game_id, my_color);
-        Ok(GameSession::with_strategy(wrapped, my_color))
+        Ok(GameSession::with_strategy(
+            self.new_strategy(game_id, my_color, false)?,
+            my_color,
+        ))
     }
 
-    fn session_file(&self, game_id: &str) -> Option<PathBuf> {
+    /// 対局ごとの戦略。`own_moves_in_history` は、戦略が手を選ぶ前の履歴に自分の手がもうあるか
+    /// （ついたてランダムの自動の序盤・キャッシュ喪失からの作り直し）。あれば凍結版が内蔵する定跡を外す
+    fn new_strategy(
+        &self,
+        game_id: &str,
+        my_color: Color,
+        own_moves_in_history: bool,
+    ) -> Result<Box<dyn Strategy + Send>, SessionError> {
+        let inner = if own_moves_in_history {
+            strategy::make_without_builtin_opening(&self.strategy_name)
+        } else {
+            strategy::make(&self.strategy_name)
+        }
+        .ok_or_else(|| SessionError::UnknownStrategy(self.strategy_name.clone()))?;
+        Ok(crate::rl::forced::wrap_for_game(
+            inner,
+            self.opening_book.as_ref(),
+            game_id,
+            my_color,
+        ))
+    }
+
+    /// 戦略が最初に手を選ぶ前に1回だけ呼ぶ。履歴に自分の手がもうあれば戦略を作り直し、`true` を返す
+    /// （作り直した戦略はまだ履歴を食っていないので、呼び出し側でコールドスタートとして prewarm する）
+    fn settle_opening(&self, game_id: &str, session: &mut GameSession) -> Result<bool, SessionError> {
+        if session.opening_settled {
+            return Ok(false);
+        }
+        session.opening_settled = true;
+        if !session.has_own_moves() {
+            return Ok(false);
+        }
+        session.strategy = self.new_strategy(game_id, session.my_color, true)?;
+        Ok(true)
+    }
+
+    /// メモリ上のセッションのキー。同じBot（や Secret を共有する派生Bot）が1局の両方の席に
+    /// 座ることがあるので、対局IDだけでなく色でも分ける
+    fn session_key(game_id: &str, my_color: Color) -> String {
+        format!("{game_id}:{}", color_letter(my_color))
+    }
+
+    /// 永続化ファイル（`<dir>/<gameId>.<b|w>.jsonl`）
+    fn session_file(&self, game_id: &str, my_color: Color) -> Option<PathBuf> {
         let dir = self.session_dir.as_ref()?;
-        let sanitized: String = game_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        Some(dir.join(format!("{sanitized}.jsonl")))
+        Some(dir.join(format!(
+            "{}.{}.jsonl",
+            sanitize_game_id(game_id),
+            color_letter(my_color)
+        )))
     }
 
+    /// 〜2026-12-08 の永続化ファイル（`<dir>/<gameId>.jsonl`、色はファイルの中に持つ）。
+    /// 更新をまたいだ対局を復元するためだけに読む
+    fn legacy_session_file(&self, game_id: &str) -> Option<PathBuf> {
+        let dir = self.session_dir.as_ref()?;
+        Some(dir.join(format!("{}.jsonl", sanitize_game_id(game_id))))
+    }
+
+    /// 終局通知（`game_end`）を受けたら、その対局のセッションと永続化ファイルを捨てる
+    /// （各Bot・各対局につき1回しか来ず再送もないので、取りこぼした分は従来どおり TTL で消える）
+    pub fn finish_game(&self, game_id: &str) {
+        let mut games = self.games.lock().expect("games mutex poisoned");
+        for color in [Color::Sente, Color::Gote] {
+            games.remove(&Self::session_key(game_id, color));
+            if let Some(path) = self.session_file(game_id, color) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        if let Some(path) = self.legacy_session_file(game_id) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[cfg(test)]
+    fn legacy_session_file_for_test(&self, game_id: &str) -> Option<PathBuf> {
+        self.legacy_session_file(game_id)
+    }
+}
+
+fn color_letter(color: Color) -> &'static str {
+    match color {
+        Color::Sente => "b",
+        Color::Gote => "w",
+    }
+}
+
+fn sanitize_game_id(game_id: &str) -> String {
+    game_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+impl SessionStore {
     /// `has_full_history` は positions が0手目を含む（＝初回リクエスト相当で、
     /// セッションをゼロから作り直せる）かどうか。差分リクエストのときだけ
     /// ディスク復元を試みる（全履歴があるならリクエスト自体が真実で、古い
@@ -261,17 +381,15 @@ impl SessionStore {
         games.retain(|_, (last_seen, _)| now.duration_since(*last_seen) < SESSION_TTL);
         self.prune_stale_session_files();
 
-        if let Some((last_seen, session)) = games.get_mut(game_id) {
-            let same_color = session.lock().expect("session mutex poisoned").my_color == my_color;
-            if same_color {
-                *last_seen = now;
-                return Ok((session.clone(), false));
-            }
+        let key = Self::session_key(game_id, my_color);
+        if let Some((last_seen, session)) = games.get_mut(&key) {
+            *last_seen = now;
+            return Ok((session.clone(), false));
         }
 
         let session = if has_full_history {
             // 全履歴つき＝作り直せるので、古い永続化ファイルは破棄して新規
-            if let Some(path) = self.session_file(game_id) {
+            if let Some(path) = self.session_file(game_id, my_color) {
                 let _ = fs::remove_file(path);
             }
             None
@@ -283,7 +401,7 @@ impl SessionStore {
             None => self.new_session(game_id, my_color)?,
         };
         let arc = Arc::new(Mutex::new(fresh));
-        games.insert(game_id.to_string(), (now, arc.clone()));
+        games.insert(key, (now, arc.clone()));
         Ok((arc, true))
     }
 
@@ -291,8 +409,14 @@ impl SessionStore {
     /// 色不一致・破損・矛盾は None（呼び出し側が新規セッションで続行し、
     /// 差分しか無ければ advance が HistoryGap / MissingPosition で拒否する）
     fn restore_session(&self, game_id: &str, my_color: Color) -> Option<GameSession> {
-        let path = self.session_file(game_id)?;
-        let data = fs::read_to_string(&path).ok()?;
+        let path = self.session_file(game_id, my_color)?;
+        // 新しい名前が無ければ更新前の名前で書いた対局を読む。旧名は色で分かれていないので、
+        // 新しい名前への写しは色の検査を含む復元が通ってからにする（先に写すと、相手の席の
+        // ファイルや壊れた中身が新しい名前に残り、続きの追記もその後ろに足されてしまう）
+        let (data, from_legacy) = match fs::read_to_string(&path) {
+            Ok(data) => (data, false),
+            Err(_) => (fs::read_to_string(self.legacy_session_file(game_id)?).ok()?, true),
+        };
         let mut session = self.new_session(game_id, my_color).ok()?;
         for line in data.lines().filter(|l| !l.trim().is_empty()) {
             let parsed: PersistedChunk = serde_json::from_str(line).ok()?;
@@ -307,6 +431,10 @@ impl SessionStore {
         if session.processed_ply == 0 || !session.model.consistent() {
             return None;
         }
+        if from_legacy {
+            // 続きは新しい名前へ追記するので、ここまでの中身を写しておく
+            fs::write(&path, &data).ok()?;
+        }
         session.persisted_events = session.log.events().len();
         Some(session)
     }
@@ -314,7 +442,7 @@ impl SessionStore {
     /// advance で新しく積まれた観測イベントを追記する。失敗しても対局は
     /// 続行する（永続化はベストエフォート。次回また末尾から追記を試みる）
     fn persist_session(&self, game_id: &str, session: &mut GameSession) {
-        let Some(path) = self.session_file(game_id) else {
+        let Some(path) = self.session_file(game_id, session.my_color) else {
             return;
         };
         let events = session.log.events();
@@ -322,10 +450,7 @@ impl SessionStore {
             return;
         }
         let chunk = PersistedChunk {
-            color: match session.my_color {
-                Color::Sente => "b".to_string(),
-                Color::Gote => "w".to_string(),
-            },
+            color: color_letter(session.my_color).to_string(),
             processed_ply: session.processed_ply,
             events: events[session.persisted_events..].to_vec(),
         };
@@ -381,7 +506,9 @@ impl SessionStore {
 
 /// リクエストを検証し、キャッシュされた（または新規の）ゲームセッションを
 /// 現在のplyまで進めたうえで着手を選び、CSA文字列で返す。
-pub fn choose_move(store: &SessionStore, req: &BotTurnRequest) -> Result<String, SessionError> {
+/// 差分リクエストを手元の履歴に足せないときは `TurnReply::RequestFullHistory` を返す
+/// （全履歴のリクエストには返さない。全履歴を受け取った直後の再要求は投了扱いになる）
+pub fn choose_move(store: &SessionStore, req: &BotTurnRequest) -> Result<TurnReply, SessionError> {
     if req.kind != "your_turn" {
         return Err(SessionError::UnsupportedRequestType(req.kind.clone()));
     }
@@ -401,12 +528,14 @@ pub fn choose_move(store: &SessionStore, req: &BotTurnRequest) -> Result<String,
         parse_bw_color(&req.color).ok_or_else(|| SessionError::InvalidColor(req.color.clone()))?;
 
     let has_full_history = req.positions.contains_key("0");
+    // 全履歴の再送を求めてよいのは差分リクエストだけ
+    let may_request_full_history = req.base_ply.is_some() && !has_full_history;
     let (arc, new_session) = store.session_for(&req.game_id, my_color, has_full_history)?;
     let mut session = arc.lock().expect("session mutex poisoned");
 
     if !req.request_id.is_empty() {
         if let Some(cached) = session.request_cache.get(&req.request_id) {
-            return Ok(cached.clone());
+            return Ok(TurnReply::Move(cached.clone()));
         }
     }
 
@@ -417,31 +546,42 @@ pub fn choose_move(store: &SessionStore, req: &BotTurnRequest) -> Result<String,
     }
 
     // 差分リクエストは basePly+1 からしか含まないので、保持済みply（復元込み）が
-    // basePly に届いていなければ適用できない。advance を汚す前に検知して
-    // 区別できるエラーで返す（保持済みが先行しているぶんには差分が重複する
-    // だけで、advance が処理済みplyを読み飛ばすので問題ない）
+    // basePly に届いていなければ適用できない（前回リクエストの取りこぼし・復元できない
+    // キャッシュ喪失）。advance を汚す前に検知して全履歴の再送を求める（保持済みが
+    // 先行しているぶんには差分が重複するだけで、advance が処理済みplyを読み飛ばす）
     if let Some(base) = req.base_ply {
-        if session.processed_ply < base && !has_full_history {
-            return Err(SessionError::HistoryGap {
-                have: session.processed_ply,
-                base,
-            });
+        if session.processed_ply < base && may_request_full_history {
+            eprintln!(
+                "[{}] 履歴が足りない（保持済み ply={} < basePly={base}）ので全履歴を求める",
+                req.game_id, session.processed_ply
+            );
+            return Ok(TurnReply::RequestFullHistory);
         }
     }
 
     let mut cold_start = new_session;
     if let Err(e) = advance(&mut session, &req.positions, req.ply) {
         if !has_full_history {
-            // 差分だけでは0手目から作り直せない。セッションを壊さずそのまま返す
+            if may_request_full_history {
+                // 差分が手元の履歴に足せない（ply の欠け等）。適用できたところまでは正しいので
+                // セッションはそのまま残し、全履歴で続きを読む
+                eprintln!("[{}] 差分を適用できない（{e}）ので全履歴を求める", req.game_id);
+                return Ok(TurnReply::RequestFullHistory);
+            }
             return Err(e);
         }
         // 想定外の食い違い（プロセス再起動直後でキャッシュが空、ply欠落等）は
         // セッションを作り直して0手目からやり直す
         *session = store.new_session(&req.game_id, my_color)?;
-        if let Some(path) = store.session_file(&req.game_id) {
+        if let Some(path) = store.session_file(&req.game_id, my_color) {
             let _ = fs::remove_file(path);
         }
         advance(&mut session, &req.positions, req.ply)?;
+        cold_start = true;
+    }
+    // ついたてランダム: 最初に手を選ぶ前の履歴に自分の手（サーバーが自動で指した序盤）があれば、
+    // 序盤の定跡を外した戦略に作り直す（作り直した戦略は履歴をまだ食っていないので prewarm する）
+    if store.settle_opening(&req.game_id, &mut session)? {
         cold_start = true;
     }
 
@@ -503,7 +643,7 @@ pub fn choose_move(store: &SessionStore, req: &BotTurnRequest) -> Result<String,
             }
         }
     }
-    Ok(csa)
+    Ok(TurnReply::Move(csa))
 }
 
 /// `Strategy::choose` に渡す `foul_tried` は、王手中は `CheckSolver` へも
@@ -946,6 +1086,8 @@ mod tests {
         BotTurnRequest {
             kind: "your_turn".into(),
             request_id: "r1".into(),
+            bot_id: None,
+            bot_params: None,
             game_id: game_id.into(),
             color: color.into(),
             number: 0,
@@ -970,6 +1112,8 @@ mod tests {
         BotTurnRequest {
             kind: "your_turn".into(),
             request_id: request_id.into(),
+            bot_id: None,
+            bot_params: None,
             game_id: game_id.into(),
             color: color.into(),
             number: 0,
@@ -1017,7 +1161,7 @@ mod tests {
         for id in ["g1", "g2", "g3"] {
             let mut positions = HashMap::new();
             positions.insert("0".to_string(), initial_entry());
-            assert_eq!(choose_move(&store, &request(id, "b", 0, positions)).unwrap(), "+5756FU");
+            assert_eq!(choose_move(&store, &request(id, "b", 0, positions)).unwrap().into_move(), "+5756FU");
         }
     }
 
@@ -1027,14 +1171,14 @@ mod tests {
         let mut positions = HashMap::new();
         positions.insert("0".to_string(), initial_entry());
         let req = request("g1", "b", 0, positions);
-        let mv = choose_move(&store, &req).unwrap();
+        let mv = choose_move(&store, &req).unwrap().into_move();
         // 7文字固定・先手番の符号
         assert_eq!(mv.len(), 7);
         assert!(mv.starts_with('+'));
         assert_eq!(store.session_count(), 1);
 
         // 同じrequestIdの再送は戦略を再実行せず、同じ応答を返す
-        assert_eq!(choose_move(&store, &req).unwrap(), mv);
+        assert_eq!(choose_move(&store, &req).unwrap().into_move(), mv);
     }
 
     #[test]
@@ -1054,7 +1198,7 @@ mod tests {
         let mut positions = HashMap::new();
         positions.insert("0".to_string(), initial_entry());
         let req0 = request("g1", "b", 0, positions.clone());
-        choose_move(&store, &req0).unwrap();
+        choose_move(&store, &req0).unwrap().into_move();
         assert_eq!(store.session_count(), 1);
 
         // 黒が7六歩、白が3四歩と進んだあと、再び黒番
@@ -1081,7 +1225,7 @@ mod tests {
             },
         );
         let req2 = request("g1", "b", 2, positions);
-        let mv = choose_move(&store, &req2).unwrap();
+        let mv = choose_move(&store, &req2).unwrap().into_move();
         assert_eq!(mv.len(), 7);
         assert!(mv.starts_with('+'));
         // 同じ gameId なのでセッションは1件のまま（作り直されていない）
@@ -1106,54 +1250,211 @@ mod tests {
         let store = SessionStore::new("heuristic".into());
         let mut positions = HashMap::new();
         positions.insert("0".to_string(), initial_entry());
-        let mv0 = choose_move(&store, &request("g-diff", "b", 0, positions)).unwrap();
+        let mv0 = choose_move(&store, &request("g-diff", "b", 0, positions)).unwrap().into_move();
 
         let mut diff = HashMap::new();
         diff.insert("1".to_string(), move_entry(&mv0, INFO_NONE));
         diff.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
         let req = subsequent_request("g-diff", "b", 0, 2, diff, "r2");
-        let mv = choose_move(&store, &req).unwrap();
+        let mv = choose_move(&store, &req).unwrap().into_move();
         assert_eq!(mv.len(), 7);
         assert!(mv.starts_with('+'));
         assert_eq!(store.session_count(), 1);
     }
 
-    /// basePly が保持済みplyより先の差分は409で拒否し、セッションを壊さない
+    /// basePly が保持済みplyより先の差分には全履歴の再送を求め、セッションを壊さない
     /// （正しい差分が後から来ればそのまま続行できる）
     #[test]
-    fn history_gap_is_rejected_without_wrecking_session() {
+    fn history_gap_requests_full_history_without_wrecking_session() {
         let store = SessionStore::new("heuristic".into());
         let mut positions = HashMap::new();
         positions.insert("0".to_string(), initial_entry());
-        let mv0 = choose_move(&store, &request("g-gap", "b", 0, positions)).unwrap();
+        let mv0 = choose_move(&store, &request("g-gap", "b", 0, positions)).unwrap().into_move();
 
         // 保持済みは ply0 なのに basePly=2 の差分が届いた（前回リクエストの取りこぼし）
         let mut skipped = HashMap::new();
         skipped.insert("3".to_string(), move_entry("+7776FU", INFO_NONE));
-        let err =
-            choose_move(&store, &subsequent_request("g-gap", "b", 2, 3, skipped, "r2")).unwrap_err();
-        assert!(matches!(err, SessionError::HistoryGap { have: 0, base: 2 }));
-        assert_eq!(err.status_code(), 409);
+        let reply = choose_move(&store, &subsequent_request("g-gap", "b", 2, 3, skipped, "r2")).unwrap();
+        assert_eq!(reply, TurnReply::RequestFullHistory);
 
         // セッションは無傷なので、正しい差分（basePly=0）は適用できる
         let mut diff = HashMap::new();
         diff.insert("1".to_string(), move_entry(&mv0, INFO_NONE));
         diff.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
-        let mv = choose_move(&store, &subsequent_request("g-gap", "b", 0, 2, diff, "r3")).unwrap();
+        let mv = choose_move(&store, &subsequent_request("g-gap", "b", 0, 2, diff, "r3")).unwrap().into_move();
         assert_eq!(mv.len(), 7);
     }
 
-    /// キャッシュ喪失（再起動相当）後の差分リクエストは、永続化なしでは
-    /// HistoryGap で拒否される
+    /// キャッシュ喪失（再起動相当）後の差分リクエストは、永続化なしなら全履歴の再送を求め、
+    /// 同じ requestId で届いた全履歴（basePly なし・game つき）から作り直して指す
     #[test]
-    fn cache_loss_without_session_dir_rejects_diff() {
+    fn cache_loss_without_session_dir_recovers_with_full_history() {
         let store = SessionStore::new("heuristic".into());
         let mut diff = HashMap::new();
-        diff.insert("3".to_string(), move_entry("+7776FU", INFO_NONE));
+        diff.insert("3".to_string(), move_entry("+5756FU", INFO_NONE));
         diff.insert("4".to_string(), move_entry("-0000ZZ", INFO_NONE));
-        let err = choose_move(&store, &subsequent_request("g-lost", "b", 2, 4, diff, "r1"))
-            .unwrap_err();
-        assert!(matches!(err, SessionError::HistoryGap { have: 0, base: 2 }));
+        let reply = choose_move(&store, &subsequent_request("g-lost", "b", 2, 4, diff, "g-lost:4:b:0")).unwrap();
+        assert_eq!(reply, TurnReply::RequestFullHistory);
+
+        let mut full = HashMap::new();
+        full.insert("0".to_string(), initial_entry());
+        full.insert("1".to_string(), move_entry("+7776FU", INFO_NONE));
+        full.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        full.insert("3".to_string(), move_entry("+5756FU", INFO_NONE));
+        full.insert("4".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        let mut recovery = request("g-lost", "b", 4, full);
+        recovery.request_id = "g-lost:4:b:0".into();
+        let mv = choose_move(&store, &recovery).unwrap().into_move();
+        assert!(mv.starts_with('+'));
+    }
+
+    /// 全履歴のリクエストには、読めなくても全履歴を求め返さない（受け取った直後の再要求は投了扱い）
+    #[test]
+    fn full_history_request_never_asks_for_full_history_again() {
+        let store = SessionStore::new("heuristic".into());
+        let mut full = HashMap::new();
+        full.insert("0".to_string(), initial_entry());
+        full.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE)); // ply1 が欠けている
+        let err = choose_move(&store, &request("g-broken", "b", 2, full)).unwrap_err();
+        assert!(matches!(err, SessionError::MissingPosition(1)));
+    }
+
+    /// ついたてランダム: 初回リクエストが自動の序盤の後（ply>0）から始まり、履歴に自分の手として
+    /// 自動で指された手も入る。履歴どおりに盤面を進めてから指す
+    #[test]
+    fn random_opening_first_request_replays_auto_moves() {
+        let store = SessionStore::new("heuristic".into());
+        let mut positions = HashMap::new();
+        positions.insert("0".to_string(), initial_entry());
+        positions.insert("1".to_string(), move_entry("+7776FU", INFO_NONE));
+        positions.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        positions.insert("3".to_string(), move_entry("+2726FU", INFO_NONE));
+        positions.insert("4".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        let mv = choose_move(&store, &request("g-random", "b", 4, positions)).unwrap().into_move();
+        assert!(mv.starts_with('+'));
+        {
+            let games = store.games.lock().unwrap();
+            let session = games[&SessionStore::session_key("g-random", Color::Sente)].1.lock().unwrap();
+            assert_eq!(session.processed_ply, 4);
+            assert_eq!(session.next_move_number, 5);
+            let pawns: Vec<_> = session
+                .model
+                .my_pieces()
+                .into_iter()
+                .filter(|p| p.role == Role::Pawn)
+                .map(|p| p.square.clone())
+                .collect();
+            assert!(pawns.contains(&"7f".to_string()) && pawns.contains(&"2f".to_string()), "{pawns:?}");
+            assert!(!pawns.contains(&"7g".to_string()) && !pawns.contains(&"2g".to_string()));
+        }
+
+        // 2回目以降はふつうの差分
+        let mut diff = HashMap::new();
+        diff.insert("5".to_string(), move_entry(&mv, INFO_NONE));
+        diff.insert("6".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        let mv2 = choose_move(&store, &subsequent_request("g-random", "b", 4, 6, diff, "r2")).unwrap().into_move();
+        assert!(mv2.starts_with('+'));
+    }
+
+    /// 後手の初回リクエストも同じ（自動の序盤の後、先手の手番が終わってから届く）
+    #[test]
+    fn random_opening_first_request_as_gote() {
+        let store = SessionStore::new("heuristic".into());
+        let mut positions = HashMap::new();
+        positions.insert("0".to_string(), initial_entry());
+        positions.insert("1".to_string(), move_entry("+0000ZZ", INFO_NONE));
+        positions.insert("2".to_string(), move_entry("-3334FU", INFO_NONE));
+        positions.insert("3".to_string(), move_entry("+0000ZZ", INFO_NONE));
+        positions.insert("4".to_string(), move_entry("-8384FU", INFO_NONE));
+        positions.insert("5".to_string(), move_entry("+0000ZZ", INFO_NONE));
+        let mv = choose_move(&store, &request("g-random-w", "w", 5, positions)).unwrap().into_move();
+        assert!(mv.starts_with('-'));
+    }
+
+    /// 自動の序盤で自分の手がラインと違えば、序盤の強制（TSUITATE_OPEN_BOOK）はラインの続きを指さない。
+    /// ラインどおりなら続きを指す
+    #[test]
+    fn random_opening_does_not_continue_a_mismatched_book_line() {
+        let book = || {
+            crate::rl::forced::book_from_json(
+                r#"{"lines":[{"moves":["7g7f","2g2f","5g5f","2h5h"],"category":"x"}]}"#,
+                1.0,
+                None,
+                crate::rl::forced::ForcedSides::Both,
+            )
+            .unwrap()
+        };
+        let auto = |own2: &str| {
+            let mut positions = HashMap::new();
+            positions.insert("0".to_string(), initial_entry());
+            positions.insert("1".to_string(), move_entry("+7776FU", INFO_NONE));
+            positions.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
+            positions.insert("3".to_string(), move_entry(own2, INFO_NONE));
+            positions.insert("4".to_string(), move_entry("-0000ZZ", INFO_NONE));
+            positions
+        };
+        let store = SessionStore::new("heuristic".into()).with_opening_book(Some(book()));
+        assert_eq!(
+            choose_move(&store, &request("g-book-match", "b", 4, auto("+2726FU"))).unwrap().into_move(),
+            "+5756FU"
+        );
+        let store = SessionStore::new("heuristic".into()).with_opening_book(Some(book()));
+        let moves: HashSet<String> = (0..12)
+            .map(|i| {
+                choose_move(&store, &request(&format!("g-book-miss{i}"), "b", 4, auto("+6766FU")))
+                    .unwrap()
+                    .into_move()
+            })
+            .collect();
+        assert!(moves.len() > 1, "ラインの続きを毎回指している: {moves:?}");
+    }
+
+    /// 定跡を内蔵した凍結版（Ninja の rl_scratch7w_v4）でも、自動の序盤の後から指せる
+    /// （内蔵の定跡を外した中の方策ネットで指す）
+    #[test]
+    fn random_opening_with_builtin_book_strategy() {
+        let store = SessionStore::new("rl_scratch7w_v4".into());
+        let mut positions = HashMap::new();
+        positions.insert("0".to_string(), initial_entry());
+        positions.insert("1".to_string(), move_entry("+9796FU", INFO_NONE));
+        positions.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        positions.insert("3".to_string(), move_entry("+1716FU", INFO_NONE));
+        positions.insert("4".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        let mv = choose_move(&store, &request("g-random-ninja", "b", 4, positions)).unwrap().into_move();
+        assert!(mv.starts_with('+'), "{mv}");
+        let games = store.games.lock().unwrap();
+        let session = games[&SessionStore::session_key("g-random-ninja", Color::Sente)].1.lock().unwrap();
+        assert!(session.opening_settled);
+    }
+
+    /// 同じBot（や Secret を共有する派生Bot）が1局の両方の席に座っても、互いのセッションを潰さない
+    #[test]
+    fn both_seats_of_one_game_keep_separate_sessions() {
+        let store = SessionStore::new("heuristic".into());
+        let mut positions = HashMap::new();
+        positions.insert("0".to_string(), initial_entry());
+        let b0 = choose_move(&store, &request("g-both", "b", 0, positions)).unwrap().into_move();
+
+        let mut wpos = HashMap::new();
+        wpos.insert("0".to_string(), initial_entry());
+        wpos.insert("1".to_string(), move_entry("+0000ZZ", INFO_NONE));
+        let w1 = choose_move(&store, &request("g-both", "w", 1, wpos)).unwrap().into_move();
+        assert_eq!(store.session_count(), 2);
+
+        let mut diff = HashMap::new();
+        diff.insert("1".to_string(), move_entry(&b0, INFO_NONE));
+        diff.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        let b2 = choose_move(&store, &subsequent_request("g-both", "b", 0, 2, diff, "rb2")).unwrap();
+        assert!(matches!(b2, TurnReply::Move(_)), "先手のセッションが残っている");
+
+        let mut wdiff = HashMap::new();
+        wdiff.insert("2".to_string(), move_entry(&w1, INFO_NONE));
+        wdiff.insert("3".to_string(), move_entry("+0000ZZ", INFO_NONE));
+        let w3 = choose_move(&store, &subsequent_request("g-both", "w", 1, 3, wdiff, "rw3")).unwrap();
+        assert!(matches!(w3, TurnReply::Move(_)), "後手のセッションが残っている");
+
+        store.finish_game("g-both");
+        assert_eq!(store.session_count(), 0);
     }
 
     /// TSUITATE_WEBHOOK_SESSION_DIR 相当の永続化があれば、キャッシュ喪失後も
@@ -1170,14 +1471,14 @@ mod tests {
         let store = SessionStore::new("heuristic".into()).with_session_dir(Some(dir.clone()));
         let mut positions = HashMap::new();
         positions.insert("0".to_string(), initial_entry());
-        let mv0 = choose_move(&store, &request("g-persist", "b", 0, positions)).unwrap();
+        let mv0 = choose_move(&store, &request("g-persist", "b", 0, positions)).unwrap().into_move();
 
         let mut diff = HashMap::new();
         diff.insert("1".to_string(), move_entry(&mv0, INFO_NONE));
         diff.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
         let mv1 =
-            choose_move(&store, &subsequent_request("g-persist", "b", 0, 2, diff, "r2")).unwrap();
-        assert!(dir.join("g-persist.jsonl").exists());
+            choose_move(&store, &subsequent_request("g-persist", "b", 0, 2, diff, "r2")).unwrap().into_move();
+        assert!(dir.join("g-persist.b.jsonl").exists());
 
         // プロセス再起動相当: 新しいストアに ply3..4 の差分だけが届く
         let store2 = SessionStore::new("heuristic".into()).with_session_dir(Some(dir.clone()));
@@ -1185,10 +1486,79 @@ mod tests {
         diff2.insert("3".to_string(), move_entry(&mv1, INFO_NONE));
         diff2.insert("4".to_string(), move_entry("-0000ZZ", INFO_NONE));
         let mv2 =
-            choose_move(&store2, &subsequent_request("g-persist", "b", 2, 4, diff2, "r3")).unwrap();
+            choose_move(&store2, &subsequent_request("g-persist", "b", 2, 4, diff2, "r3")).unwrap().into_move();
         assert_eq!(mv2.len(), 7);
         assert!(mv2.starts_with('+'));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 更新前の名前（`<gameId>.jsonl`）で書いた永続化ファイルからも復元できる
+    #[test]
+    fn session_dir_restores_from_legacy_file_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsuitate-webhook-session-legacy-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = SessionStore::new("heuristic".into()).with_session_dir(Some(dir.clone()));
+        let mut positions = HashMap::new();
+        positions.insert("0".to_string(), initial_entry());
+        let mv0 = choose_move(&store, &request("g-legacy", "b", 0, positions)).unwrap().into_move();
+        let mut diff = HashMap::new();
+        diff.insert("1".to_string(), move_entry(&mv0, INFO_NONE));
+        diff.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        let mv1 =
+            choose_move(&store, &subsequent_request("g-legacy", "b", 0, 2, diff, "r2")).unwrap().into_move();
+        let legacy = store.legacy_session_file_for_test("g-legacy").unwrap();
+        fs::rename(dir.join("g-legacy.b.jsonl"), &legacy).unwrap();
+
+        let store2 = SessionStore::new("heuristic".into()).with_session_dir(Some(dir.clone()));
+        let mut diff2 = HashMap::new();
+        diff2.insert("3".to_string(), move_entry(&mv1, INFO_NONE));
+        diff2.insert("4".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        let reply = choose_move(&store2, &subsequent_request("g-legacy", "b", 2, 4, diff2, "r3")).unwrap();
+        assert!(matches!(reply, TurnReply::Move(_)));
+        assert!(dir.join("g-legacy.b.jsonl").exists(), "続きは新しい名前へ書く");
+
+        store2.finish_game("g-legacy");
+        assert!(!dir.join("g-legacy.b.jsonl").exists() && !legacy.exists(), "終局で消す");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 旧名のファイルは色で分かれていないので、もう一方の席の復元では使わず、新しい名前へも写さない
+    #[test]
+    fn legacy_file_of_other_seat_is_not_copied() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsuitate-webhook-session-legacy-other-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 先手の席が旧名で書いた永続化ファイル
+        let store = SessionStore::new("heuristic".into()).with_session_dir(Some(dir.clone()));
+        let mut positions = HashMap::new();
+        positions.insert("0".to_string(), initial_entry());
+        let mv0 = choose_move(&store, &request("g-other", "b", 0, positions)).unwrap().into_move();
+        let mut diff = HashMap::new();
+        diff.insert("1".to_string(), move_entry(&mv0, INFO_NONE));
+        diff.insert("2".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        choose_move(&store, &subsequent_request("g-other", "b", 0, 2, diff, "r2")).unwrap().into_move();
+        let legacy = store.legacy_session_file_for_test("g-other").unwrap();
+        fs::rename(dir.join("g-other.b.jsonl"), &legacy).unwrap();
+
+        // 再起動後、後手の席に差分が届く: 旧名は先手のものなので復元できず、全履歴を求める
+        let store2 = SessionStore::new("heuristic".into()).with_session_dir(Some(dir.clone()));
+        let mut wdiff = HashMap::new();
+        wdiff.insert("4".to_string(), move_entry("-0000ZZ", INFO_NONE));
+        wdiff.insert("5".to_string(), move_entry("+0000ZZ", INFO_NONE));
+        let reply = choose_move(&store2, &subsequent_request("g-other", "w", 3, 5, wdiff, "rw5")).unwrap();
+        assert_eq!(reply, TurnReply::RequestFullHistory);
+        assert!(!dir.join("g-other.w.jsonl").exists(), "先手の中身を後手の名前へ写さない");
+        assert!(legacy.exists(), "先手の席の復元のために旧名は残す");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1739,7 +2109,7 @@ mod tests {
             .max()
             .unwrap();
         let req = request("g-long", "b", last_ply, positions);
-        let mv = choose_move(&store, &req).unwrap();
+        let mv = choose_move(&store, &req).unwrap().into_move();
         assert_eq!(mv.len(), 7);
     }
 
@@ -1861,7 +2231,7 @@ mod tests {
             .unwrap();
         let req = request("g-long-v10", "b", last_ply, positions);
         let start = std::time::Instant::now();
-        let mv = choose_move(&store, &req).unwrap();
+        let mv = choose_move(&store, &req).unwrap().into_move();
         let elapsed = start.elapsed();
         println!("estimator_v10 cold-start replay ({last_ply} plies) took {elapsed:?} -> {mv}");
         assert_eq!(mv.len(), 7);
@@ -1889,7 +2259,7 @@ mod tests {
             .unwrap();
         let req = request("g-long-rl-search", "b", last_ply, positions);
         let start = std::time::Instant::now();
-        let mv = choose_move(&store, &req).unwrap();
+        let mv = choose_move(&store, &req).unwrap().into_move();
         let elapsed = start.elapsed();
         println!("rl_search cold-start replay ({last_ply} plies) took {elapsed:?} -> {mv}");
         assert_eq!(mv.len(), 7);
