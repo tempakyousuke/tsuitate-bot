@@ -26,7 +26,9 @@
 //! 誤差より小さい差で順位を断定しないこと。
 //!
 //! 反則になる (候補, サンプル) の値は `rl_search` と同じく「そのサンプルで合法な推奨手の値の方策加重平均」
-//! （＝反則した後に方策で指し直す）へ付け替え、反則の割合を `foul` に返す。
+//! （＝反則した後に方策で指し直す）へ付け替え、反則の割合を `foul` に返す。付け替えた値には反則1回を
+//! 使う損が入らない（価値ヘッドは反則1回をほぼ減点しない）ので、反則の割合が高い手の Q は最善手と
+//! ほぼ同じに見える。表示側は `foul` を Q より先に見せること。
 
 use std::collections::HashSet;
 
@@ -229,11 +231,11 @@ pub fn decision_at(game: &GameRecord, step: usize) -> Result<Option<DecisionPoin
     for i in 0..=game.moves.len() {
         let side = pos.turn();
         for f in game.foul_attempts.iter().filter(|f| f.move_number as usize == i + 1) {
-            if done == step {
-                return Ok(Some(decision(&pos, &logs, &fouls, &tried, Some((f.usi.clone(), true)))));
-            }
             if f.by_color != side {
                 return Err(format!("{}手目の反則 {} の手番が合わない", i + 1, f.usi));
+            }
+            if done == step {
+                return Ok(Some(decision(&pos, &logs, &fouls, &tried, Some((f.usi.clone(), true)))));
             }
             add_foul_obs(side, f.usi.clone(), &pos, &mut logs, &mut fouls);
             tried.insert(f.usi.clone());
