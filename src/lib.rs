@@ -43,6 +43,7 @@ pub mod protocol;
 pub mod record;
 pub mod referee;
 pub mod resume;
+pub mod review;
 pub mod rl;
 pub mod scenario_core;
 pub mod selfplay;
