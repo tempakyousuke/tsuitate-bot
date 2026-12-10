@@ -378,7 +378,7 @@ pub fn step_leaf(
 
 /// 観測ログから「自分が駒を取ったマス（相手に露見）」と「自分の手が触れたマス」を作る。
 /// `EstimatorStrategy::choose` の2手読みと同じ定義（estimator の my_capture_sq / my_touched_sq）
-fn my_squares(log: &ObservationLog) -> (Vec<Coord>, Vec<Coord>) {
+pub fn my_squares(log: &ObservationLog) -> (Vec<Coord>, Vec<Coord>) {
     let mut captures = vec![];
     let mut touched = vec![];
     for e in log.events() {
@@ -391,7 +391,7 @@ fn my_squares(log: &ObservationLog) -> (Vec<Coord>, Vec<Coord>) {
     (captures, touched)
 }
 
-fn push_move_squares(mv: &ShogiMove, captured: bool, captures: &mut Vec<Coord>, touched: &mut Vec<Coord>) {
+pub fn push_move_squares(mv: &ShogiMove, captured: bool, captures: &mut Vec<Coord>, touched: &mut Vec<Coord>) {
     let to = match *mv {
         ShogiMove::Board { to, .. } | ShogiMove::Drop { to, .. } => to,
     };
@@ -408,7 +408,7 @@ fn push_move_squares(mv: &ShogiMove, captured: bool, captures: &mut Vec<Coord>, 
 /// （phys_taint > 0 = 幽霊取りなどで救済した物理不整合の盤面、info_miss > 0 = 情報制約だけを
 /// 緩めたソフト救済の盤面。どちらの減衰も推定器が logw へ課金済み）。
 /// 重みは `weighted_unique_particles` と同じ規約（logw を max で正規化し、同一指紋を畳み込む）
-fn search_pool(est: &Estimator, me: Color, usable: impl Fn(u8, u8) -> bool) -> Vec<(Position, f64)> {
+pub fn search_pool(est: &Estimator, me: Color, usable: impl Fn(u8, u8) -> bool) -> Vec<(Position, f64)> {
     let max_logw = est
         .log_weights()
         .iter()
