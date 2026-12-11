@@ -806,7 +806,7 @@ fn checker_hyps_of(
 }
 
 /// 王手を受けた時点の王手駒がいうるマスを、マスクの版 `mask_version` の推論で（重複なし。並びは筋・段の昇順）。
-/// エンコーダ v9 の逃げた王手駒の候補が使う（`checker_squares_at` はマスク v3 相当で、v6 の 141番が読む）
+/// エンコーダ v9 の逃げた王手駒の候補が使う（`checker_squares_at` はマスク v3 相当で、v6 の 131番が読む）
 pub(crate) fn checker_squares_versioned(
     pieces: &[VisiblePiece],
     hand: &HashMap<Role, u32>,

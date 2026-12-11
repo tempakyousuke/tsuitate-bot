@@ -215,8 +215,8 @@ pub const NUM_PLANES_V8: usize = E_OPP_BOARD + 14;
 //   相手が持ちうる駒種・開き王手の元のマスの否定）で作り直す。**版は 8 で固定**（`MASK_VERSION` を渡すとマスクを上げたときに
 //   学習済みのネットの入力が変わる）。自己対局 200局の計測で王手中の 38% で候補が減り（平均 10.8 → 9.4マス）、真の王手駒を
 //   落とさなかった。この組を使うネットは 88番を読まない
-// - 逃げた王手駒の候補（`checker_memo8`）: v6 の 141番はマスク v3 相当の候補から作る。王手を受けた時点の自駒と持ち駒で、
-//   版 8 の推論の候補から作る（それ以外は 141番と同じ）。この組を使うネットは 141番を読まない
+// - 逃げた王手駒の候補（`checker_memo8`）: v6 の 131番はマスク v3 相当の候補から作る。王手を受けた時点の自駒と持ち駒で、
+//   版 8 の推論の候補から作る（それ以外は 131番と同じ）。この組を使うネットは 131番を読まない
 // - 締めた相手玉の候補の規則 1〜6（`king_tight6`）: 規則 5（居ると分かっている駒を王手の読みに使う、#205）と規則 6（自分の
 //   飛び駒が通り抜けたマスに玉はいない、#206）を足した版。規則は名指しで渡す（v8 の 152番と同じ理由）。この組を使うネットは
 //   152番・124番・89番を読まない
@@ -605,7 +605,7 @@ pub fn encode_into_cached(
     // 逃げた王手駒の候補（v6）。`pending_check` = いま受けている王手の候補と手数（解消するまで）、
     // `checker_memo` = 最後に解消した王手の（残っている候補, 王手の時点の候補数, 手数）
     let mut last_opp_capture: Option<Coord> = None;
-    // 並びは [v6 の 141番（マスク v3 相当の候補）, v9 の版 8 の推論の候補]。v9 でなければ 2つ目は作らない
+    // 並びは [v6 の 131番（マスク v3 相当の候補）, v9 の版 8 の推論の候補]。v9 でなければ 2つ目は作らない
     let mut pending_check: [Option<(Vec<Coord>, u32)>; 2] = [None, None];
     let mut checker_memo: [Option<(Vec<Coord>, usize, u32)>; 2] = [None, None];
     // 相手の手数の合計（v6。並びは `OC_*`）。王手かどうかは直後の `Check` で分かる
@@ -996,8 +996,14 @@ pub fn encode_into_cached(
             }
         }
         // 逃げた王手駒の候補。値は 鮮度 ÷ 王手の時点の候補数（そのマスにまだいる見込みの目安）。いま自駒がいるマスは除く。
-        // 着手履歴が欠けていると王手の時点の自駒が追えないので書かない
+        // 着手履歴が欠けていると王手の時点の自駒が追えないので書かない。v9 の 172番は受理手の手数の並びも確かめる
+        // （玉が動いて戻る手だけが欠けると今の自駒の配置は合うが、王手の時点の玉のマスを誤って真の王手駒を落とす。
+        // 131番は学習済みのネットが読んでいるので条件を変えない）
+        let memo8_ok = moves_contiguous(log, now);
         for (k, plane) in [(0, E_CHECKER_MEMO), (1, E_CHECKER_MEMO8)] {
+            if k == 1 && !memo8_ok {
+                continue;
+            }
             if let (false, Some((cands, n, mn))) = (history_broken, &checker_memo[k]) {
                 for &c in cands {
                     if board.piece_at(c).is_none() {
@@ -1790,7 +1796,7 @@ mod tests {
                     let v6 = encode_planes(NUM_PLANES_V6, &view, referee.log(side), referee.foul_tried(side));
                     // 値 = 王手の手数からの鮮度 ÷ 王手の時点の候補数（取っていない王手駒のマスには自駒が着地も通過もできない）
                     let want = DECAY.powi((view.move_number - check_mn) as i32) / n_cands.unwrap() as f32;
-                    for c in checkers {
+                    for &c in &checkers {
                         if after.piece_at(c).is_some_and(|pc| pc.color == other) {
                             let v = v6[E_CHECKER_MEMO * 81 + square_index(normalize(c, side))];
                             assert!(
@@ -1799,6 +1805,18 @@ mod tests {
                                 n_cands
                             );
                             n_memo += 1;
+                        }
+                    }
+                    // v9 の 172番（版 8 の推論の候補）も、取っていない真の王手駒を落とさない。候補数は 131番以下なので
+                    // 値は 131番以上（131番の部分集合であることは `v9の足したプレーンは…` が見る）
+                    let v9 = encode_planes(NUM_PLANES_V9, &view, referee.log(side), referee.foul_tried(side));
+                    for c in checkers {
+                        if after.piece_at(c).is_some_and(|pc| pc.color == other) {
+                            let v = v9[E_CHECKER_MEMO8 * 81 + square_index(normalize(c, side))];
+                            assert!(
+                                v >= want - 1e-6,
+                                "game {game} {side:?}: 172番が逃げた王手駒 {c:?} を落とした（値 {v} < {want}）"
+                            );
                         }
                     }
                 }
@@ -1993,7 +2011,7 @@ mod tests {
         assert!(narrower > 0, "規則 4 で候補が1マスも外れていない（152番の検査が空振りしている）");
     }
 
-    /// v9: 前半は v8 と同じ。版 8 の推論の王手駒の候補は 88番の中にあって真の王手駒を含み、逃げた王手駒の候補は 141番の中、
+    /// v9: 前半は v8 と同じ。版 8 の推論の王手駒の候補は 88番の中にあって真の王手駒を含み、逃げた王手駒の候補は 131番の中、
     /// 規則 1〜6 の相手玉の候補は 152番の中にあって真の相手玉を含む。持ち駒の合計の下界・上界は真の持ち駒の合計を挟み、
     /// 下界は駒種ごとの下界の和以上。どれも1回は元の版より締まること（写しでも通る空振りを防ぐ）
     #[test]
@@ -2225,6 +2243,33 @@ mod tests {
         let cap = HAND_TOTAL_CAP as f32;
         assert_eq!(total_of(full), (0.0, 1.0 / cap));
         assert_eq!(total_of(&empty), (0.0, 19.0 / cap), "空ログは下界 0・上界は保有数の和");
+
+        // v9 の逃げた王手駒の候補（172番）: 玉が動いて戻る手（5i4h・4h5i）だけが欠けたログ。今の自駒の配置は合うので
+        // 欠けの印は立たないが、王手（2b6f）を受けた時点の玉を 5九と誤るので、候補から真の王手駒の 6六が落ちる。
+        // 受理手の手数の並びで見つけて書かない
+        {
+        let mut referee = Referee::new();
+        for usi in ["5i4h", "3c3d", "5g5f", "2b6f", "4h5i", "4c4d", "9g9f", "9c9d"] {
+            assert!(matches!(referee.step(usi, 0), StepResult::Accepted), "{usi}");
+        }
+        let view = referee.view(side, [0, 0], 0);
+        let full = referee.log(side);
+        let checker = parse_usi_square("6f").unwrap();
+        let memo8 = |log: &ObservationLog| -> Vec<f32> {
+            plane(&encode_planes(NUM_PLANES_V9, &view, log, &HashSet::new()), E_CHECKER_MEMO8).to_vec()
+        };
+        assert!(memo8(full)[square_index(normalize(checker, side))] > 0.0, "欠けていないログでは 6六が候補に残る");
+        let mut gap = ObservationLog::default();
+        for e in full.events() {
+            if !matches!(e, Observation::MyMove { usi, .. } if usi == "5i4h" || usi == "4h5i") {
+                gap.record(e.clone());
+            }
+        }
+        assert!(!moves_contiguous(&gap, view.move_number));
+        let obs = encode_planes(NUM_PLANES_V9, &view, &gap, &HashSet::new());
+        assert_eq!(plane(&obs, P_SCALAR + S_HISTORY_BROKEN)[0], 0.0, "自駒の配置の照合だけでは欠けが分からない例になっている");
+        assert!(memo8(&gap).iter().all(|&v| v == 0.0), "受理手が欠けたログで 172番を書いた");
+        }
 
         // 途中の欠け: 後手が歩を取った手（2d2e）だけを取りこぼしたログ。両方の手数の規約で保有数へ戻る
         let renumber = |log: &ObservationLog, shift: u32| -> ObservationLog {

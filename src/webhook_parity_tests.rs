@@ -295,7 +295,7 @@ fn play_parity_game(strategy_name: &str, me: Color, seed: u64, auto_plies: u32, 
         assert!(
             encode_planes(NUM_PLANES_V9, &w_view, &w_log, &w_foul)
                 == encode_planes(NUM_PLANES_V9, &s_view, s_log, s_foul),
-            "{at}: 方策ネットの入力（v8）が違う"
+            "{at}: 方策ネットの入力（v9）が違う"
         );
         assert_eq!(
             legal_mask(&w_view, &w_log, &w_foul),
