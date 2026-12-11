@@ -541,7 +541,7 @@ pub const SHARED_MODEL_PINS: &[(&str, &str, &str, &str)] = &[
         // 規則 5 は bit を渡したときだけ動き、`new`（規則 1〜3）と v8 の固定コピーが名指しする規則 1〜4 の出力は変わらない。
         // `rl凍結版は元の重みと同じ手を指す`（全版）で確かめた。ここは「読んだ上での更新」
         "src/deduce_king.rs",
-        "337de7e10bc1de1245ad6ac591f4f53ec99571288e486917119972d20bb84b00",
+        "0db5fe79f5fffe84e479cb0f9c42b21b687f7fe466bffdcb433d4f3267b038b4",
         "deduce_king",
         include_str!("../deduce_king.rs"),
     ),

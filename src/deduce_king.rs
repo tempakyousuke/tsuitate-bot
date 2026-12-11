@@ -65,7 +65,7 @@ pub struct KingCandidatesTight {
     done: usize,
     gave_up: bool,
     rules: u8,
-    /// 直前の自分の受理手（着地点, 元のマス, 駒を取ったか）。規則 4 が使う
+    /// 直前の自分の受理手（着地点, 元のマス, 駒を取ったか）。規則 4・5 が使う
     last_my_move: Option<(Coord, Option<Coord>, bool)>,
     /// 直前の相手の1手を計算し直すための材料（規則 4。自分の手番の間だけ持つ）
     last_opp: Option<LastOpp>,
@@ -343,12 +343,10 @@ impl KingCandidatesTight {
                         p.sure = false;
                         let mut moved = st.normal(&p.moved);
                         match resolve {
-                            Some((cb, my_move)) => moved.extend(
-                                not_king
-                                    .iter()
-                                    .copied()
-                                    .filter(|&k| resolvable_from(cb, my_color, my_move, captured_sq, p.sq, k)),
-                            ),
+                            Some((cb, my_move)) => {
+                                let ok = resolvable_from(cb, my_color, my_move, captured_sq, p.sq);
+                                moved.extend(not_king.iter().copied().filter(|&k| ok(k)));
+                            }
                             None => moved.extend(not_king.iter().copied()),
                         }
                         p.moved = moved;
@@ -721,48 +719,55 @@ fn resolvable_from(
     my_move: (Coord, Option<Coord>, bool),
     captured_sq: Option<Coord>,
     s: Coord,
-    k: Coord,
-) -> bool {
-    if k == s {
-        return false;
-    }
-    if cb.piece_at(s).is_some() {
-        return true; // 自駒のマス（ここへは来ないはず）。絞らない
-    }
+) -> impl Fn(Coord) -> bool {
+    // 自駒のマス（ここへは来ないはず）なら絞らない
+    let own = cb.piece_at(s).is_some();
     let mut b = cb.clone();
-    b.set(s, Some(crate::shogi::Piece { color: my_color.other(), role: Role::Gold }));
-    let (to, from, captured) = my_move;
-    if !newly_attacked_squares(&b, my_color, to, from, captured).contains(&k) {
-        return false;
+    if !own {
+        b.set(s, Some(crate::shogi::Piece { color: my_color.other(), role: Role::Gold }));
     }
-    let reach = |t: Coord| {
-        let (df, dr) = (t.file - s.file, t.rank - s.rank);
-        if df.abs() == 1 && dr.abs() == 2 {
+    let (to, from, captured) = my_move;
+    // 玉の候補 k によらず s ごとに決まる
+    let newly = newly_attacked_squares(&b, my_color, to, from, captured);
+    move |k: Coord| {
+        if k == s {
+            return false;
+        }
+        if own {
             return true;
         }
-        if (df, dr) == (0, 0) || !(df == 0 || dr == 0 || df.abs() == dr.abs()) {
+        if !newly.contains(&k) {
             return false;
         }
-        let unit = (df.signum(), dr.signum());
-        let mut c = Coord { file: s.file + unit.0, rank: s.rank + unit.1 };
-        while c != t {
-            // 玉は k にいるので、k を通り抜けては動けない
-            if c == k || b.piece_at(c).is_some() {
+        let reach = |t: Coord| {
+            let (df, dr) = (t.file - s.file, t.rank - s.rank);
+            if df.abs() == 1 && dr.abs() == 2 {
+                return true;
+            }
+            if (df, dr) == (0, 0) || !(df == 0 || dr == 0 || df.abs() == dr.abs()) {
                 return false;
             }
-            c = Coord { file: c.file + unit.0, rank: c.rank + unit.1 };
-        }
-        true
-    };
-    b.pieces().any(|(c, pc)| {
-        if pc.color != my_color || !b.attacks(c, k) {
-            return false;
-        }
-        match captured_sq {
-            Some(x) => x == c && reach(c),
-            None => all_squares().into_iter().any(|t| between(c, k, t) && reach(t)),
-        }
-    })
+            let unit = (df.signum(), dr.signum());
+            let mut c = Coord { file: s.file + unit.0, rank: s.rank + unit.1 };
+            while c != t {
+                // 玉は k にいるので、k を通り抜けては動けない
+                if c == k || b.piece_at(c).is_some() {
+                    return false;
+                }
+                c = Coord { file: c.file + unit.0, rank: c.rank + unit.1 };
+            }
+            true
+        };
+        b.pieces().any(|(c, pc)| {
+            if pc.color != my_color || !b.attacks(c, k) {
+                return false;
+            }
+            match captured_sq {
+                Some(x) => x == c && reach(c),
+                None => all_squares().into_iter().any(|t| between(c, k, t) && reach(t)),
+            }
+        })
+    }
 }
 
 fn all_squares() -> std::collections::BTreeSet<Coord> {
@@ -1154,6 +1159,45 @@ mod tests {
         let around: std::collections::BTreeSet<Coord> =
             set(&["3c", "3d", "3e", "4c", "4e", "5c", "5d", "5e"]);
         assert!(!all.is_empty() && all.is_subset(&around), "4四の玉が逃げた先だけ: {all:?}");
+    }
+
+    /// 規則 5 ②の判定（`resolvable_from`）を決まった盤で: 王手駒を取る応手・合駒・開き王手・両王手
+    #[test]
+    fn 王手を解消できる駒のマスだけ残す() {
+        use crate::shogi::Piece;
+        let me = Color::Sente;
+        let mine = |role| Some(Piece { color: me, role });
+        // ▲7七角打の王手、玉 5五
+        let mut cb = Position::empty(me);
+        cb.set(sq("5i"), mine(Role::King));
+        cb.set(sq("7g"), mine(Role::Bishop));
+        let drop = (sq("7g"), None, false);
+        let ok = |captured: Option<&str>, s: &str, k: &str| resolvable_from(&cb, me, drop, captured.map(sq), sq(s))(sq(k));
+        assert!(ok(None, "8f", "5e"), "8六の駒は 6六へ合駒できる（7六を通る）");
+        assert!(ok(Some("7g"), "8f", "5e"), "8六の駒は 7七の角を取れる");
+        assert!(!ok(Some("7g"), "9h", "5e"), "9八から 7七へは1手で届かない");
+        assert!(!ok(None, "9h", "5e"), "9八から 6六へは1手で届かない");
+        assert!(!ok(None, "4d", "5e"), "4四から 6六へは玉の 5五を通り抜けないと届かない");
+        assert!(!ok(None, "4d", "4d"), "そのマスの駒が玉の場合はこの判定の外");
+        assert!(ok(None, "6c", "5e"), "6三から 6六へは筋を下りて届く");
+        assert!(ok(None, "7d", "5e"), "7四から 6六へは桂の跳び（向きは両方数える）");
+        // 開き王手: 5六の駒が 4七へ動いて 5八の飛車の筋が開いた。玉 5三
+        let mut cb = Position::empty(me);
+        cb.set(sq("5i"), mine(Role::King));
+        cb.set(sq("5h"), mine(Role::Rook));
+        cb.set(sq("4g"), mine(Role::Silver));
+        let discover = (sq("4g"), Some(sq("5f")), false);
+        let ok = |s: &str, k: &str| resolvable_from(&cb, me, discover, None, sq(s))(sq(k));
+        assert!(ok("4d", "5c"), "4四から 5四へ合駒できる");
+        assert!(!ok("2i", "5c"), "2九からは 4七の銀に遮られて筋へ届かない");
+        // 両王手（角 7七・飛 5八、玉 5五）: どちらか1つを解消できれば残す（真の応手を落とさない弱めの条件）
+        let mut cb = Position::empty(me);
+        cb.set(sq("5i"), mine(Role::King));
+        cb.set(sq("5h"), mine(Role::Rook));
+        cb.set(sq("7g"), mine(Role::Bishop));
+        let ok = |s: &str| resolvable_from(&cb, me, (sq("7g"), None, false), None, sq(s))(sq("5e"));
+        assert!(ok("4f"), "4六から 5六（飛の筋）へ届く");
+        assert!(!ok("1a"), "1一からはどちらの筋へも届かない");
     }
 
     /// 規則 5 ①: いまも確かにいる相手の駒は王手の利きを遮る。打ちの反則で 5二が埋まっていると分かった直後の
@@ -1651,7 +1695,7 @@ mod tests {
         println!("うち規則 5（規則 1〜4 より）で絞れた {narrower5}（落としたマス 計{removed5}）");
         // 先頭からたどり直す時間（エンコーダは続きだけ食わせるので、1手番あたりはこれよりずっと小さい）
         println!(
-            "先頭からたどり直す時間 / 決定点: 規則 1〜4 {:.1}µs, 規則 1〜3 {:.1}µs",
+            "先頭からたどり直す時間 / 決定点: 規則 1〜5 {:.1}µs, 規則 1〜3 {:.1}µs",
             time[0].as_secs_f64() * 1e6 / checked as f64,
             time[1].as_secs_f64() * 1e6 / checked as f64
         );
