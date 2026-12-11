@@ -98,10 +98,13 @@ impl KingCandidatesTight {
     /// ①その駒はいまも確かにそこにいるなら、王手の利きを遮る ②その駒が王手への応手で動いたなら、その手は
     /// その駒のマスから王手を解消する手（王手駒を取るか合駒）だったはず
     pub const RULE_KNOWN_CHECK: u8 = 16;
+    /// 規則 6（2026-12-11）: 自分の飛び駒の手が受理されたら、通り抜けたマスは空いている（玉もいない）。
+    /// 元の版は着地点と自駒のマスしか落とさないので、飛車・角・香が素通りした筋に玉の候補が残っていた
+    pub const RULE_PASSED: u8 = 32;
     /// 今の版の規則の全部。`king_tight` のプレーン（エンコーダ v6・v7）は学習済みのネットが規則 1〜3 で読んでいるので
     /// `new` のまま。規則 4 を入力に使うのは次のエンコーダの版から
     pub const RULES_ALL: u8 =
-        Self::RULE_CAPTURE | Self::RULE_CHECK | Self::RULE_MOVED | Self::RULE_FOUL_OCC | Self::RULE_KNOWN_CHECK;
+        Self::RULE_CAPTURE | Self::RULE_CHECK | Self::RULE_MOVED | Self::RULE_FOUL_OCC | Self::RULE_KNOWN_CHECK | Self::RULE_PASSED;
 
     /// 規則 1〜3。**凍結版の方策ネットのエンコーダ（固定コピー）がこれを呼ぶので、規則を足しても変えない**
     /// （規則を足したら `RULES_ALL` へ入れる）
@@ -265,7 +268,14 @@ impl KingCandidatesTight {
                     }
                     _ => None,
                 };
+                let passed: Vec<Coord> = match squares {
+                    Some((to, Some(from))) if rules & Self::RULE_PASSED != 0 => {
+                        all_squares().into_iter().filter(|&x| between(from, to, x)).collect()
+                    }
+                    _ => vec![],
+                };
                 let filter = |set: &mut BTreeSet<Coord>| {
+                    set.retain(|k| !passed.contains(k));
                     if declared {
                         match &newly {
                             Some(newly) => set.retain(|k| newly.contains(k)),
@@ -1161,6 +1171,42 @@ mod tests {
         assert!(!all.is_empty() && all.is_subset(&around), "4四の玉が逃げた先だけ: {all:?}");
     }
 
+    /// 規則 6: 飛び駒が通り抜けたマスには玉はいない（▲4六飛→4二飛成で 4四は空いていた）
+    #[test]
+    fn 飛び駒が通り抜けたマスに玉はいない() {
+        let mine = |n: u32, usi: &str| Observation::MyMove { move_number: n, usi: usi.to_string(), captured: None };
+        let theirs = |n: u32| Observation::OpponentMoved { move_number: n, captured_my_piece_at: None };
+        let mut log = ObservationLog::default();
+        log.record(mine(1, "2g2f"));
+        for n in 0..4u32 {
+            log.record(theirs(2 + 2 * n));
+            log.record(mine(3 + 2 * n, ["9g9f", "9f9e", "1g1f", "1f1e"][n as usize]));
+        }
+        log.record(theirs(10));
+        log.record(mine(11, "2f2e"));
+        log.record(theirs(12));
+        log.record(mine(13, "2h2f"));
+        log.record(theirs(14));
+        let run = |rules: u8, log: &ObservationLog| {
+            let mut t = KingCandidatesTight::with_rules(Color::Sente, rules);
+            t.advance(log);
+            t.candidates(log, &Default::default())
+        };
+        // ▲2六飛→4六飛→4二飛成。4二へ成り込む手は 4五・4四・4三を通り抜ける
+        log.record(mine(15, "2f4f"));
+        log.record(theirs(16));
+        let before = run(KingCandidatesTight::RULES_ALL, &log);
+        assert!(before.contains(&sq("4d")), "{before:?}");
+        log.record(mine(17, "4f4b+"));
+        let all = run(KingCandidatesTight::RULES_ALL, &log);
+        let without = run(KingCandidatesTight::RULES_ALL & !KingCandidatesTight::RULE_PASSED, &log);
+        // 4五は 4六の飛車の、4三は 4二の竜の隣なので元から候補に無い
+        for x in ["4d"] {
+            assert!(without.contains(&sq(x)), "規則 6 なしでは {x} が残る: {without:?}");
+            assert!(!all.contains(&sq(x)), "{x} は飛車が通り抜けた: {all:?}");
+        }
+    }
+
     /// 規則 5 ②の判定（`resolvable_from`）を決まった盤で: 王手駒を取る応手・合駒・開き王手・両王手
     #[test]
     fn 王手を解消できる駒のマスだけ残す() {
@@ -1520,7 +1566,10 @@ mod tests {
         let drop_roles = [Role::Lance, Role::Knight, Role::Silver, Role::Gold, Role::Bishop, Role::Rook];
         let (mut checked, mut narrower, mut slider_fouls, mut promote_fouls) = (0usize, 0usize, 0usize, 0usize);
         let mut narrower5 = 0usize;
-        let rules4 = KingCandidatesTight::RULES_ALL & !KingCandidatesTight::RULE_KNOWN_CHECK;
+        let rules4 = KingCandidatesTight::RULE_CAPTURE
+            | KingCandidatesTight::RULE_CHECK
+            | KingCandidatesTight::RULE_MOVED
+            | KingCandidatesTight::RULE_FOUL_OCC;
         for game in 0..games {
             let mut referee = Referee::new();
             let mut all = colors.map(KingCandidatesTight::latest);
@@ -1630,9 +1679,9 @@ mod tests {
             }
         }
         println!(
-            "検査 {checked} / 規則 4・5 で絞れた {narrower}（うち規則 5 {narrower5}） / 飛び駒の2マスの反則 {slider_fouls}（うち成りの指定 {promote_fouls}）"
+            "検査 {checked} / 規則 4・5 で絞れた {narrower}（うち規則 5・6 {narrower5}） / 飛び駒の2マスの反則 {slider_fouls}（うち成りの指定 {promote_fouls}）"
         );
-        assert!(narrower5 > 0, "規則 5 で一度も絞れていない");
+        assert!(narrower5 > 0, "規則 5・6 で一度も絞れていない");
         assert!(slider_fouls > 0, "飛び駒の反則が起きていない");
         assert!(promote_fouls > 0, "成りを指定した飛び駒の反則が起きていない");
         assert!(narrower > 0, "規則 4 で一度も絞れていない");
@@ -1653,7 +1702,10 @@ mod tests {
         files.sort();
         let (mut games, mut checked, mut narrower, mut removed) = (0usize, 0usize, 0usize, 0usize);
         let (mut narrower5, mut removed5) = (0usize, 0usize);
-        let rules4 = KingCandidatesTight::RULES_ALL & !KingCandidatesTight::RULE_KNOWN_CHECK;
+        let rules4 = KingCandidatesTight::RULE_CAPTURE
+            | KingCandidatesTight::RULE_CHECK
+            | KingCandidatesTight::RULE_MOVED
+            | KingCandidatesTight::RULE_FOUL_OCC;
         let mut time = [std::time::Duration::ZERO; 2];
         for path in &files {
             let Some(end) = crate::truth_replay::load_end(&path.to_string_lossy()) else { continue };
@@ -1692,12 +1744,13 @@ mod tests {
             });
         }
         println!("{games}局 / 検査 {checked} / 規則 4・5 で絞れた {narrower}（落としたマス 計{removed}）");
-        println!("うち規則 5（規則 1〜4 より）で絞れた {narrower5}（落としたマス 計{removed5}）");
+        println!("うち規則 5・6（規則 1〜4 より）で絞れた {narrower5}（落としたマス 計{removed5}）");
         // 先頭からたどり直す時間（エンコーダは続きだけ食わせるので、1手番あたりはこれよりずっと小さい）
         println!(
-            "先頭からたどり直す時間 / 決定点: 規則 1〜5 {:.1}µs, 規則 1〜3 {:.1}µs",
+            "先頭からたどり直す時間 / 決定点: 規則 1〜6 {:.1}µs, 規則 1〜3 {:.1}µs",
             time[0].as_secs_f64() * 1e6 / checked as f64,
             time[1].as_secs_f64() * 1e6 / checked as f64
         );
     }
 }
+
