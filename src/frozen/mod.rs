@@ -540,8 +540,10 @@ pub const SHARED_MODEL_PINS: &[(&str, &str, &str, &str)] = &[
         // 2026-12-10 更新: 規則 5（居ると分かっている相手の駒を王手の読みに使う）を `RULE_KNOWN_CHECK` として足した。
         // 規則 5 は bit を渡したときだけ動き、`new`（規則 1〜3）と v8 の固定コピーが名指しする規則 1〜4 の出力は変わらない。
         // `rl凍結版は元の重みと同じ手を指す`（全版）で確かめた。ここは「読んだ上での更新」
+        // 2026-12-11 更新: 規則 6（自分の飛び駒が通り抜けたマスに玉はいない）を `RULE_PASSED` として足した。規則 5 と同じく
+        // bit を渡したときだけ動く。ここは「読んだ上での更新」
         "src/deduce_king.rs",
-        "0db5fe79f5fffe84e479cb0f9c42b21b687f7fe466bffdcb433d4f3267b038b4",
+        "fcb2ec18ddb21f4a187b554e8470354d46e418210be6771f073188035c226ffe",
         "deduce_king",
         include_str!("../deduce_king.rs"),
     ),
