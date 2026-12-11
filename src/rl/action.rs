@@ -19,14 +19,14 @@
 //! 観測からの除外（`MASK_VERSION` 2、2026-10-02〜）を持たない旧マスクは `basic_legal_mask`。
 //! 凍結版 rl_v15〜rl_v22 はこちらで学習・凍結されている。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::board::{
     Coord, Promotion, drop_targets, make_usi_drop, make_usi_move, move_targets, orient,
     parse_usi_square, promotion_choice, rays, steps,
 };
 use crate::observation::{Observation, ObservationLog};
-use crate::protocol::{Color, PlayerView, Role};
+use crate::protocol::{Color, PlayerView, Role, VisiblePiece};
 use crate::shogi::{
     HAND_ROLE_TOTAL, HAND_ROLES, ShogiMove, hand_index, parse_usi, promote_role, unpromote_role,
 };
@@ -253,9 +253,20 @@ pub struct DeducedFacts {
 }
 
 pub fn deduced_facts(view: &PlayerView, log: &ObservationLog, foul_tried: &HashSet<String>) -> DeducedFacts {
-    let candidates: HashSet<String> = candidate_usis(view).into_iter().collect();
     // 学習済み方策への観測入力はマスクv2の時点の推論で固定する。
-    let d = Deduction::new(view, log, foul_tried, &candidates, 2);
+    deduced_facts_version(view, log, foul_tried, 2)
+}
+
+/// `deduced_facts` をマスクの版 `mask_version` の推論で。エンコーダ v9 の王手駒がいうるマスは版 8 で固定して呼ぶ
+/// （`MASK_VERSION` を渡すと、マスクを上げたときに学習済みのネットの入力が変わる）
+pub fn deduced_facts_version(
+    view: &PlayerView,
+    log: &ObservationLog,
+    foul_tried: &HashSet<String>,
+    mask_version: u32,
+) -> DeducedFacts {
+    let candidates: HashSet<String> = candidate_usis(view).into_iter().collect();
+    let d = Deduction::new(view, log, foul_tried, &candidates, mask_version);
     let mut occupied: Vec<Coord> = d.occupied.into_iter().collect();
     occupied.sort_by_key(|c| (c.file, c.rank));
     let blocked = d
@@ -376,16 +387,16 @@ fn reachable(o: Coord, x: Coord) -> bool {
 
 /// 自分の盤上駒と持駒で総数を使い切った駒種は、相手の着手駒になれない。
 /// それ以外は失われた駒や相手の持駒かもしれないので、成り・不成とも候補に残す。
-fn possible_opponent_roles(view: &PlayerView) -> Vec<Role> {
+fn possible_opponent_roles(pieces: &[VisiblePiece], your_hand: &HashMap<Role, u32>) -> Vec<Role> {
     let mut own = [0u32; HAND_ROLES.len()];
-    for piece in &view.your_pieces {
+    for piece in pieces {
         if let Some(i) = hand_index(unpromote_role(piece.role)) {
             own[i] += 1;
         }
     }
     let mut roles = vec![Role::King];
     for (i, role) in HAND_ROLES.into_iter().enumerate() {
-        let hand = view.your_hand.get(&role).copied().unwrap_or(0);
+        let hand = your_hand.get(&role).copied().unwrap_or(0);
         if own[i].saturating_add(hand) < HAND_ROLE_TOTAL[i] {
             roles.push(role);
             roles.extend(promote_role(role));
@@ -608,32 +619,7 @@ impl Deduction {
         captured_at: Option<Coord>,
         mask_version: u32,
     ) -> Option<(Coord, Vec<CheckerHyp>)> {
-        let own: HashSet<Coord> = view
-            .your_pieces
-            .iter()
-            .filter_map(|p| parse_usi_square(&p.square))
-            .collect();
-        let king = view
-            .your_pieces
-            .iter()
-            .find(|p| p.role == Role::King)
-            .and_then(|p| parse_usi_square(&p.square))?;
-        let opponent_roles = (mask_version >= 8 || (mask_version >= 4 && captured_at.is_some()))
-            .then(|| possible_opponent_roles(view));
-        let mut hyps = checker_hyps_on(
-            &own, king, view.your_color, captured_at, mask_version >= 3, opponent_roles.as_deref(),
-            mask_version >= 7,
-        );
-        if mask_version >= 8 {
-            // 自分が総数を保有する駒種は、相手の王手駒にもなれない（成駒も含む）。
-            // 隣接・桂・飛び駒の全候補を、相手側の向きの利きで検査する。
-            // 遮りはここでは仮定せず、保有可能な駒種が1つでも届けば残す。
-            let roles = opponent_roles.as_deref().expect("v8 has opponent roles");
-            hyps.retain(|h| roles.iter().any(|&role| {
-                role_reaches(role, view.your_color.other(), h.square, king)
-            }));
-        }
-        if hyps.is_empty() { None } else { Some((king, hyps)) }
+        checker_hyps_of(&view.your_pieces, &view.your_hand, view.your_color, captured_at, mask_version)
     }
 
     fn rules_out(&self, usi: &str, mv: &ShogiMove) -> bool {
@@ -785,6 +771,55 @@ fn checker_hyps_on(
         }
     }
     hyps
+}
+
+/// `Deduction::checker_hyps` の本体。`pieces` / `hand` は王手を受けた時点の自駒と自分の持ち駒
+/// （マスクは今の視界、エンコーダ v9 の逃げた王手駒の候補は過去の王手の時点の `GameModel` から渡す）
+fn checker_hyps_of(
+    pieces: &[VisiblePiece],
+    hand: &HashMap<Role, u32>,
+    color: Color,
+    captured_at: Option<Coord>,
+    mask_version: u32,
+) -> Option<(Coord, Vec<CheckerHyp>)> {
+    let own: HashSet<Coord> = pieces.iter().filter_map(|p| parse_usi_square(&p.square)).collect();
+    let king = pieces
+        .iter()
+        .find(|p| p.role == Role::King)
+        .and_then(|p| parse_usi_square(&p.square))?;
+    let opponent_roles = (mask_version >= 8 || (mask_version >= 4 && captured_at.is_some()))
+        .then(|| possible_opponent_roles(pieces, hand));
+    let mut hyps = checker_hyps_on(
+        &own, king, color, captured_at, mask_version >= 3, opponent_roles.as_deref(),
+        mask_version >= 7,
+    );
+    if mask_version >= 8 {
+        // 自分が総数を保有する駒種は、相手の王手駒にもなれない（成駒も含む）。
+        // 隣接・桂・飛び駒の全候補を、相手側の向きの利きで検査する。
+        // 遮りはここでは仮定せず、保有可能な駒種が1つでも届けば残す。
+        let roles = opponent_roles.as_deref().expect("v8 has opponent roles");
+        hyps.retain(|h| roles.iter().any(|&role| {
+            role_reaches(role, color.other(), h.square, king)
+        }));
+    }
+    if hyps.is_empty() { None } else { Some((king, hyps)) }
+}
+
+/// 王手を受けた時点の王手駒がいうるマスを、マスクの版 `mask_version` の推論で（重複なし。並びは筋・段の昇順）。
+/// エンコーダ v9 の逃げた王手駒の候補が使う（`checker_squares_at` はマスク v3 相当で、v6 の 131番が読む）
+pub(crate) fn checker_squares_versioned(
+    pieces: &[VisiblePiece],
+    hand: &HashMap<Role, u32>,
+    color: Color,
+    captured_at: Option<Coord>,
+    mask_version: u32,
+) -> Vec<Coord> {
+    let mut out: Vec<Coord> = checker_hyps_of(pieces, hand, color, captured_at, mask_version)
+        .map(|(_, hyps)| hyps.into_iter().map(|h| h.square).collect())
+        .unwrap_or_default();
+    out.sort_by_key(|c| (c.file, c.rank));
+    out.dedup();
+    out
 }
 
 /// 王手を受けた時点の、王手駒がいうるマス（重複なし。並びは筋・段の昇順）。エンコーダが過去の王手についても
@@ -1194,7 +1229,7 @@ mod tests {
                 "9/9/9/9/4k4/9/9/9/9"
             };
             let view = view_from_sfen(board, side, &hand);
-            let roles = possible_opponent_roles(&view);
+            let roles = possible_opponent_roles(&view.your_pieces, &view.your_hand);
             for role in [Role::Rook, Role::Dragon, Role::Bishop, Role::Horse] {
                 assert!(!roles.contains(&role));
             }
