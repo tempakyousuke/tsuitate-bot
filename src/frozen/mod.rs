@@ -543,7 +543,7 @@ pub const SHARED_MODEL_PINS: &[(&str, &str, &str, &str)] = &[
         // 2026-12-11 更新: 規則 6（自分の飛び駒が通り抜けたマスに玉はいない）を `RULE_PASSED` として足した。規則 5 と同じく
         // bit を渡したときだけ動く。ここは「読んだ上での更新」
         "src/deduce_king.rs",
-        "69a9599a9931fa759435ec8b160a6199e679ae16db55d5f16a26b29e1703f49f",
+        "fcb2ec18ddb21f4a187b554e8470354d46e418210be6771f073188035c226ffe",
         "deduce_king",
         include_str!("../deduce_king.rs"),
     ),

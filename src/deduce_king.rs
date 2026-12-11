@@ -102,7 +102,7 @@ impl KingCandidatesTight {
     /// 元の版は着地点と自駒のマスしか落とさないので、飛車・角・香が素通りした筋に玉の候補が残っていた
     pub const RULE_PASSED: u8 = 32;
     /// 今の版の規則の全部。`king_tight` のプレーン（エンコーダ v6・v7）は学習済みのネットが規則 1〜3 で読んでいるので
-    /// `new` のまま。規則 4 を入力に使うのは次のエンコーダの版から
+    /// `new` のまま。規則 4 は v8 の 152番が規則 1〜4 を名指しで使っている。規則 5・6 を入力に使うのは次のエンコーダの版から
     pub const RULES_ALL: u8 =
         Self::RULE_CAPTURE | Self::RULE_CHECK | Self::RULE_MOVED | Self::RULE_FOUL_OCC | Self::RULE_KNOWN_CHECK | Self::RULE_PASSED;
 
@@ -1207,6 +1207,54 @@ mod tests {
         }
     }
 
+    /// 規則 6 を、候補を盤全体に広げた上で確かめる: 角の斜め・香・王手を受けている手番の飛車の横の動き
+    #[test]
+    fn 飛び駒の斜め香王手中も通り抜けたマスを落とす() {
+        let mine = |n: u32, usi: &str| Observation::MyMove { move_number: n, usi: usi.to_string(), captured: None };
+        let theirs = |n: u32| Observation::OpponentMoved { move_number: n, captured_my_piece_at: None };
+        // 候補を自駒のいないマス全部にしてから、末尾の自分の手を処理させる
+        let after = |prefix: &[Observation], usi: &str, rules: u8| {
+            let mut log = ObservationLog::default();
+            for e in prefix {
+                log.record(e.clone());
+            }
+            log.record(mine(prefix.len() as u32 + 1, usi));
+            // 末尾の自分の手の手前まで処理させる（自分の手は宣言を待って保留される）
+            let mut t = KingCandidatesTight::with_rules(Color::Sente, rules);
+            t.advance(&log);
+            let board = my_only_board(&t.model);
+            t.cands = all_squares().into_iter().filter(|&k| board.piece_at(k).is_none()).collect();
+            t.known.clear();
+            t.candidates(&log, &Default::default())
+        };
+        // `passed` = 通り抜けたマスのうち、自駒の隣などで元から落ちないもの。落ちるのはちょうどそれだけ
+        let check = |without: &std::collections::BTreeSet<Coord>, all: &std::collections::BTreeSet<Coord>, passed: &[&str]| {
+            let dropped: std::collections::BTreeSet<Coord> = without.difference(all).copied().collect();
+            assert!(all.is_subset(without));
+            assert_eq!(dropped, set(passed));
+        };
+        let no6 = KingCandidatesTight::RULES_ALL & !KingCandidatesTight::RULE_PASSED;
+        // 角の斜め: ▲7六歩の後の ▲8八角→3三角は 7七・6六・5五・4四を通る（7七は 8九の桂、6六は 6七の歩、4四は 3三の角の
+        // 隣で元から落ちる）
+        let prefix = [mine(1, "7g7f"), theirs(2)];
+        check(&after(&prefix, "8h3c", no6), &after(&prefix, "8h3c", KingCandidatesTight::RULES_ALL), &["5e"]);
+        // 香: ▲9六歩の後の ▲9九香→9七香は 9八を通る
+        let prefix = [mine(1, "9g9f"), theirs(2)];
+        check(&after(&prefix, "9i9g", no6), &after(&prefix, "9i9g", KingCandidatesTight::RULES_ALL), &["9h"]);
+        // 王手を受けている手番: 2筋の歩を伸ばした後、▲2八飛→2五飛は 2七・2六を通る（2六は飛車の隣で元から落ちる）
+        let prefix = [
+            mine(1, "2g2f"),
+            theirs(2),
+            mine(3, "2f2e"),
+            theirs(4),
+            mine(5, "2e2d"),
+            theirs(6),
+            Observation::Check { in_check: Color::Sente },
+        ];
+        let (a, b) = (after(&prefix, "2h2e", no6), after(&prefix, "2h2e", KingCandidatesTight::RULES_ALL));
+        check(&a, &b, &["2g"]);
+    }
+
     /// 規則 5 ②の判定（`resolvable_from`）を決まった盤で: 王手駒を取る応手・合駒・開き王手・両王手
     #[test]
     fn 王手を解消できる駒のマスだけ残す() {
@@ -1565,7 +1613,7 @@ mod tests {
         let colors = [Color::Sente, Color::Gote];
         let drop_roles = [Role::Lance, Role::Knight, Role::Silver, Role::Gold, Role::Bishop, Role::Rook];
         let (mut checked, mut narrower, mut slider_fouls, mut promote_fouls) = (0usize, 0usize, 0usize, 0usize);
-        let mut narrower5 = 0usize;
+        let (mut narrower5, mut narrower6) = (0usize, 0usize);
         let rules4 = KingCandidatesTight::RULE_CAPTURE
             | KingCandidatesTight::RULE_CHECK
             | KingCandidatesTight::RULE_MOVED
@@ -1574,6 +1622,7 @@ mod tests {
             let mut referee = Referee::new();
             let mut all = colors.map(KingCandidatesTight::latest);
             let mut upto4 = colors.map(|c| KingCandidatesTight::with_rules(c, rules4));
+            let mut upto5 = colors.map(|c| KingCandidatesTight::with_rules(c, rules4 | KingCandidatesTight::RULE_KNOWN_CHECK));
             let mut base = colors.map(KingCandidatesTight::new);
             let mut locked = colors.map(ImmobilePawnsAlias::new);
             let mut step_no = 0u32;
@@ -1664,7 +1713,11 @@ mod tests {
                     upto4[i].advance(log);
                     let c4 = upto4[i].candidates(log, &lk);
                     assert!(a.is_subset(&c4), "seed={seed} 局{game} 試行{step_no} {me:?}視点: 規則 1〜4 より広い");
-                    narrower5 += (a.len() < c4.len()) as usize;
+                    upto5[i].advance(log);
+                    let c5 = upto5[i].candidates(log, &lk);
+                    assert!(c5.is_subset(&c4) && a.is_subset(&c5));
+                    narrower5 += (c5.len() < c4.len()) as usize;
+                    narrower6 += (a.len() < c5.len()) as usize;
                     let truth = referee.position().king_square(me.other()).expect("玉");
                     assert!(
                         a.contains(&truth),
@@ -1679,9 +1732,10 @@ mod tests {
             }
         }
         println!(
-            "検査 {checked} / 規則 4・5 で絞れた {narrower}（うち規則 5・6 {narrower5}） / 飛び駒の2マスの反則 {slider_fouls}（うち成りの指定 {promote_fouls}）"
+            "検査 {checked} / 規則 4〜6 で絞れた {narrower}（規則 5 で {narrower5}・規則 6 で {narrower6}） / 飛び駒の2マスの反則 {slider_fouls}（うち成りの指定 {promote_fouls}）"
         );
-        assert!(narrower5 > 0, "規則 5・6 で一度も絞れていない");
+        assert!(narrower5 > 0, "規則 5 で一度も絞れていない");
+        assert!(narrower6 > 0, "規則 6 で一度も絞れていない");
         assert!(slider_fouls > 0, "飛び駒の反則が起きていない");
         assert!(promote_fouls > 0, "成りを指定した飛び駒の反則が起きていない");
         assert!(narrower > 0, "規則 4 で一度も絞れていない");
@@ -1743,7 +1797,7 @@ mod tests {
                 }
             });
         }
-        println!("{games}局 / 検査 {checked} / 規則 4・5 で絞れた {narrower}（落としたマス 計{removed}）");
+        println!("{games}局 / 検査 {checked} / 規則 4〜6 で絞れた {narrower}（落としたマス 計{removed}）");
         println!("うち規則 5・6（規則 1〜4 より）で絞れた {narrower5}（落としたマス 計{removed5}）");
         // 先頭からたどり直す時間（エンコーダは続きだけ食わせるので、1手番あたりはこれよりずっと小さい）
         println!(
@@ -1753,4 +1807,3 @@ mod tests {
         );
     }
 }
-
