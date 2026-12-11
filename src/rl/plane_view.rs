@@ -14,7 +14,7 @@ use crate::protocol::PlayerView;
 use crate::rl::action::{index_square, normalize};
 use crate::rl::encode::{
     self as e, HISTORY_MOVES, NUM_PLANES, NUM_PLANES_DEDUCED, NUM_PLANES_V3, NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6,
-    NUM_PLANES_V7, NUM_PLANES_V8,
+    NUM_PLANES_V7, NUM_PLANES_V8, NUM_PLANES_V9,
 };
 use crate::selfplay::{MAX_FOULS, MAX_PLIES};
 
@@ -32,7 +32,7 @@ pub struct PlaneView {
     /// 組の見出し
     pub group: &'static str,
     pub label: String,
-    /// 足したエンコーダの版（"v1"〜"v8"）
+    /// 足したエンコーダの版（"v1"〜"v9"）
     pub version: &'static str,
     /// 全面に同じ値を入れるプレーンなら、その値
     pub scalar: Option<f32>,
@@ -134,10 +134,13 @@ fn layout() -> Vec<Spec> {
     add(e::D_OCC, G_FACT, "相手の駒がいると確定したマス".into(), Unit::Board);
     add(e::D_BLOCK, G_FACT, "飛び越え反則の間のマス（1/マス数）".into(), Unit::Board);
     add(e::D_CHECKER, G_FACT, "王手駒がいうるマス（1/候補数）".into(), Unit::Board);
+    add(e::E_CHECKER8, G_FACT, "王手駒がいうるマス（マスク版8の推論。1/候補数）".into(), Unit::Board);
     add(e::E_CHECKER_MEMO, G_FACT, "逃げた王手駒がいたかもしれないマス（鮮度÷候補数）".into(), Unit::Board);
+    add(e::E_CHECKER_MEMO8, G_FACT, "逃げた王手駒がいたかもしれないマス（版8の推論。鮮度÷候補数）".into(), Unit::Board);
     add(e::D_KING, G_FACT, "相手玉がいうるマス".into(), Unit::Board);
     add(e::E_KING_TIGHT, G_FACT, "相手玉がいうるマス（締めた版）".into(), Unit::Board);
     add(e::E_KING_TIGHT4, G_FACT, "相手玉がいうるマス（締めた版・規則4込み）".into(), Unit::Board);
+    add(e::E_KING_TIGHT6, G_FACT, "相手玉がいうるマス（締めた版・規則1〜6）".into(), Unit::Board);
     add(e::E_HOME_KNIGHT, G_FACT, "相手の2一の桂がいうる枠の中のマス".into(), Unit::Board);
     add(e::E_HOME_KNIGHT + 1, G_FACT, "相手の8一の桂がいうる枠の中のマス".into(), Unit::Board);
     add(e::E_HOME_KNIGHT + 2, G_FACT, "相手の2一の桂が枠の外かもしれない（出た・取った）".into(), Unit::Flag);
@@ -165,6 +168,8 @@ fn layout() -> Vec<Spec> {
     for (i, k) in KANJI[..7].iter().enumerate() {
         add(e::E_HAND + i, G_COUNT, format!("相手の持ち駒の上界 {k}"), Unit::Pieces(e::ROLE_TOTAL[i]));
     }
+    add(e::E_HAND_TOTAL + e::HT_LO, G_COUNT, "相手の持ち駒の合計の下界".into(), Unit::Pieces(e::HAND_TOTAL_CAP));
+    add(e::E_HAND_TOTAL + e::HT_HI, G_COUNT, "相手の持ち駒の合計の上界".into(), Unit::Pieces(e::HAND_TOTAL_CAP));
     for (i, k) in KANJI[..7].iter().enumerate() {
         add(e::E_OPP_BOARD + e::OB_LO + i, G_COUNT, format!("相手の盤上の駒数の下界 {k}"), Unit::Pieces(e::ROLE_TOTAL[i]));
     }
@@ -212,7 +217,8 @@ fn version_of(index: usize) -> &'static str {
         i if i < NUM_PLANES_V5 => "v5",
         i if i < NUM_PLANES_V6 => "v6",
         i if i < NUM_PLANES_V7 => "v7",
-        _ => "v8",
+        i if i < NUM_PLANES_V8 => "v8",
+        _ => "v9",
     }
 }
 
@@ -236,10 +242,10 @@ fn note_of(unit: Unit, v: f32) -> Option<String> {
     }
 }
 
-/// `view` の側の観測から作った入力（エンコーダ v8 の全プレーン）を、表示する順に返す
+/// `view` の側の観測から作った入力（エンコーダ v9 の全プレーン）を、表示する順に返す
 pub fn plane_views(view: &PlayerView, log: &ObservationLog, foul_tried: &HashSet<String>) -> Vec<PlaneView> {
     let color = view.your_color;
-    let buf = e::encode_planes(NUM_PLANES_V8, view, log, foul_tried);
+    let buf = e::encode_planes(NUM_PLANES_V9, view, log, foul_tried);
     // マス番号（正規化済み）→ 実際のマス。`normalize` は自分自身が逆変換
     let square = |i: usize| make_usi_square(normalize(index_square(i), color));
     layout()
@@ -282,7 +288,7 @@ mod tests {
     fn 見出しは全部のプレーンをちょうど1回ずつ覆う() {
         let mut seen: Vec<usize> = layout().iter().map(|s| s.index).collect();
         seen.sort();
-        assert_eq!(seen, (0..NUM_PLANES_V8).collect::<Vec<_>>());
+        assert_eq!(seen, (0..NUM_PLANES_V9).collect::<Vec<_>>());
         // 版の境目は v3 以降の組の並びと合う
         for (name, start, n) in EXTRA_PLANE_GROUPS {
             let want = match name {
@@ -291,6 +297,7 @@ mod tests {
                 "lost_fresh" | "lost_roles" | "cap_roles" | "pawn_files" => "v5",
                 "ray_hits" => "v7",
                 "drop_fouls" | "king_tight4" | "home_knights" | "opp_board" => "v8",
+                "checkers8" | "checker_memo8" | "king_tight6" | "hand_total" => "v9",
                 _ => "v6",
             };
             for i in start..start + n {
@@ -314,7 +321,7 @@ mod tests {
             for me in [Color::Sente, Color::Gote] {
                 let view = make_view(&rep.pos, me, &rep.fouls);
                 let log = &rep.logs[side_idx(me)];
-                let buf = e::encode_planes(NUM_PLANES_V8, &view, log, &none);
+                let buf = e::encode_planes(NUM_PLANES_V9, &view, log, &none);
                 for spec in &specs {
                     let plane = &buf[spec.index * 81..(spec.index + 1) * 81];
                     if !matches!(spec.unit, Unit::Board) {
@@ -327,7 +334,7 @@ mod tests {
                     }
                 }
                 let views = plane_views(&view, log, &none);
-                assert_eq!(views.len(), NUM_PLANES_V8);
+                assert_eq!(views.len(), NUM_PLANES_V9);
                 let at = |index: usize| views.iter().find(|v| v.index == Some(index)).unwrap();
                 // 自玉のプレーンは自玉のマス1つだけ
                 let king_role = e::ROLES.iter().position(|r| *r == Role::King).unwrap();

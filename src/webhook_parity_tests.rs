@@ -24,7 +24,7 @@ use crate::board::{make_usi_drop, make_usi_move};
 use crate::protocol::{Color, PlayerView};
 use crate::referee::{Referee, StepResult};
 use crate::rl::action::legal_mask;
-use crate::rl::encode::{NUM_PLANES_V8, encode_planes};
+use crate::rl::encode::{NUM_PLANES_V9, encode_planes};
 use crate::shogi::{Outcome, Position, ShogiMove, parse_usi, promote_role, unpromote_role};
 use crate::webhook_csa::{CsaMoveKind, parse_csa_move, role_to_csa2, to_csa_square, usi_move_to_csa};
 use crate::webhook_protocol::{
@@ -293,8 +293,8 @@ fn play_parity_game(strategy_name: &str, me: Color, seed: u64, auto_plies: u32, 
         );
         assert_eq!(&w_foul, s_foul, "{at}: 反則済みの手が違う");
         assert!(
-            encode_planes(NUM_PLANES_V8, &w_view, &w_log, &w_foul)
-                == encode_planes(NUM_PLANES_V8, &s_view, s_log, s_foul),
+            encode_planes(NUM_PLANES_V9, &w_view, &w_log, &w_foul)
+                == encode_planes(NUM_PLANES_V9, &s_view, s_log, s_foul),
             "{at}: 方策ネットの入力（v8）が違う"
         );
         assert_eq!(
