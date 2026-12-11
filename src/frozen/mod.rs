@@ -537,8 +537,11 @@ pub const SHARED_MODEL_PINS: &[(&str, &str, &str, &str)] = &[
         // `RULE_FOUL_OCC` として足した。凍結版の固定コピーとエンコーダが呼ぶ `KingCandidatesTight::new` は規則 1〜3 のままで、
         // 規則 4 込みは `latest`（まだ誰も入力に使っていない）。`new` の出力が変わらないことは
         // `rl凍結版は元の重みと同じ手を指す`（全版）で確かめた。ここは「読んだ上での更新」
+        // 2026-12-10 更新: 規則 5（居ると分かっている相手の駒を王手の読みに使う）を `RULE_KNOWN_CHECK` として足した。
+        // 規則 5 は bit を渡したときだけ動き、`new`（規則 1〜3）と v8 の固定コピーが名指しする規則 1〜4 の出力は変わらない。
+        // `rl凍結版は元の重みと同じ手を指す`（全版）で確かめた。ここは「読んだ上での更新」
         "src/deduce_king.rs",
-        "2c8176bc2b52ffb11165aa5f8d915ee18cb46c0698b9bf52edc83acd31d77498",
+        "0db5fe79f5fffe84e479cb0f9c42b21b687f7fe466bffdcb433d4f3267b038b4",
         "deduce_king",
         include_str!("../deduce_king.rs"),
     ),

@@ -48,6 +48,8 @@ struct KnownPiece {
     moved: std::collections::BTreeSet<Coord>,
     /// この駒が玉だった、としたときの玉の候補
     king: std::collections::BTreeSet<Coord>,
+    /// 分かってから相手がまだ1手も指していない（いまも確かにそのマスにいる。規則 5）
+    sure: bool,
 }
 
 /// `opp_king_candidates_tight` の途中状態（使い方は `crate::deduce::KingCandidates` と同じ）
@@ -63,7 +65,7 @@ pub struct KingCandidatesTight {
     done: usize,
     gave_up: bool,
     rules: u8,
-    /// 直前の自分の受理手（着地点, 元のマス, 駒を取ったか）。規則 4 が使う
+    /// 直前の自分の受理手（着地点, 元のマス, 駒を取ったか）。規則 4・5 が使う
     last_my_move: Option<(Coord, Option<Coord>, bool)>,
     /// 直前の相手の1手を計算し直すための材料（規則 4。自分の手番の間だけ持つ）
     last_opp: Option<LastOpp>,
@@ -92,9 +94,14 @@ impl KingCandidatesTight {
     pub const RULE_MOVED: u8 = 4;
     /// 規則 4（2026-11-30）: 今の手番の反則で相手の駒がいると確定したマスから、直前の相手の1手を計算し直す
     pub const RULE_FOUL_OCC: u8 = 8;
+    /// 規則 5（2026-12-10）: 居ると分かっている相手の駒（規則 3）を、自分がかけた王手の読みに使う。
+    /// ①その駒はいまも確かにそこにいるなら、王手の利きを遮る ②その駒が王手への応手で動いたなら、その手は
+    /// その駒のマスから王手を解消する手（王手駒を取るか合駒）だったはず
+    pub const RULE_KNOWN_CHECK: u8 = 16;
     /// 今の版の規則の全部。`king_tight` のプレーン（エンコーダ v6・v7）は学習済みのネットが規則 1〜3 で読んでいるので
     /// `new` のまま。規則 4 を入力に使うのは次のエンコーダの版から
-    pub const RULES_ALL: u8 = Self::RULE_CAPTURE | Self::RULE_CHECK | Self::RULE_MOVED | Self::RULE_FOUL_OCC;
+    pub const RULES_ALL: u8 =
+        Self::RULE_CAPTURE | Self::RULE_CHECK | Self::RULE_MOVED | Self::RULE_FOUL_OCC | Self::RULE_KNOWN_CHECK;
 
     /// 規則 1〜3。**凍結版の方策ネットのエンコーダ（固定コピー）がこれを呼ぶので、規則を足しても変えない**
     /// （規則を足したら `RULES_ALL` へ入れる）
@@ -246,7 +253,16 @@ impl KingCandidatesTight {
                     Some(Observation::Check { in_check }) if *in_check == opp
                 );
                 let newly = match (declared, squares) {
-                    (true, Some((to, from))) => Some(newly_attacked_squares(&board, my_color, to, from, captured.is_some())),
+                    (true, Some((to, from))) => {
+                        // 規則 5 ①: いまも確かにいる相手の駒は利きを遮る（そのマスの駒が玉なら王手はそこに届く）
+                        let mut b = board.clone();
+                        if rules & Self::RULE_KNOWN_CHECK != 0 {
+                            for p in self.known.iter().filter(|p| p.sure && board.piece_at(p.sq).is_none()) {
+                                b.set(p.sq, Some(crate::shogi::Piece { color: opp, role: Role::Gold }));
+                            }
+                        }
+                        Some(newly_attacked_squares(&b, my_color, to, from, captured.is_some()))
+                    }
                     _ => None,
                 };
                 let filter = |set: &mut BTreeSet<Coord>| {
@@ -317,9 +333,22 @@ impl KingCandidatesTight {
                         });
                     }
                     let not_king = st.stay(&self.cands);
+                    // 規則 5 ②: 直前の自分の手が王手なら、この手で動いたのが p（玉でない）とき、その手は p のマスから
+                    // 王手を解消した手。王手のとき p はそのマスにいたので、利きも遮っていた
+                    let resolve = match (&checking_board, self.last_my_move) {
+                        (Some(cb), Some(my_move)) if rules & Self::RULE_KNOWN_CHECK != 0 => Some((cb, my_move)),
+                        _ => None,
+                    };
                     for p in &mut self.known {
+                        p.sure = false;
                         let mut moved = st.normal(&p.moved);
-                        moved.extend(not_king.iter().copied());
+                        match resolve {
+                            Some((cb, my_move)) => {
+                                let ok = resolvable_from(cb, my_color, my_move, captured_sq, p.sq);
+                                moved.extend(not_king.iter().copied().filter(|&k| ok(k)));
+                            }
+                            None => moved.extend(not_king.iter().copied()),
+                        }
                         p.moved = moved;
                         p.king = st.normal(&p.king);
                     }
@@ -328,7 +357,7 @@ impl KingCandidatesTight {
                         // 駒を取った駒は取ったマスにいる
                         self.known.retain(|p| p.sq != x);
                         let king = self.cands.contains(&x).then_some(x).into_iter().collect();
-                        self.push_known(KnownPiece { sq: x, moved: BTreeSet::new(), king });
+                        self.push_known(KnownPiece { sq: x, moved: BTreeSet::new(), king, sure: true });
                     }
                     self.drop_useless_known();
                 }
@@ -345,7 +374,7 @@ impl KingCandidatesTight {
                     // 前から居ると分かっていたマスなら、いま居ると分かったほうへ置き換える（こちらのほうが絞れる）
                     self.known.retain(|p| p.sq != sq);
                     let king = self.cands.contains(&sq).then_some(sq).into_iter().collect();
-                    self.push_known(KnownPiece { sq, moved: BTreeSet::new(), king });
+                    self.push_known(KnownPiece { sq, moved: BTreeSet::new(), king, sure: true });
                 }
                 if rules & Self::RULE_FOUL_OCC != 0
                     && let Some(lo) = &self.last_opp
@@ -677,6 +706,69 @@ impl<'a> DiscoveredCheck<'a> {
 }
 
 // ---- 以下は deduce.rs の同名の関数の写し（あちらは pin されているので共有にできない） ----
+
+/// 規則 5 ②: 王手（`cb` = 王手をかけた手の後の自駒だけの盤、`my_move` = その手）を受けた玉が `k` にいて、相手が
+/// `s` にいた駒（玉でない）を動かして王手を解消できたか。王手のとき `s` は埋まっていたので、`s` を相手の駒で
+/// 埋めた盤で、`k` は自分の手で新たに利きが生じ得たマスで（王手を受けていた）、ある王手駒 `c` について
+/// `s` の駒が1手で `c` を取る（相手が取ったマスが `c`）か `c` と `k` の間へ入れること。
+/// 相手の駒の種類は分からないので、`s` から8方向の直線（自駒で止まる）と桂の跳び（向きは両方）を全部数える。
+/// 必要条件だけを見るので健全（真の玉を落とさない）
+fn resolvable_from(
+    cb: &Position,
+    my_color: Color,
+    my_move: (Coord, Option<Coord>, bool),
+    captured_sq: Option<Coord>,
+    s: Coord,
+) -> impl Fn(Coord) -> bool {
+    // 自駒のマス（ここへは来ないはず）なら絞らない
+    let own = cb.piece_at(s).is_some();
+    let mut b = cb.clone();
+    if !own {
+        b.set(s, Some(crate::shogi::Piece { color: my_color.other(), role: Role::Gold }));
+    }
+    let (to, from, captured) = my_move;
+    // 玉の候補 k によらず s ごとに決まる
+    let newly = newly_attacked_squares(&b, my_color, to, from, captured);
+    move |k: Coord| {
+        if k == s {
+            return false;
+        }
+        if own {
+            return true;
+        }
+        if !newly.contains(&k) {
+            return false;
+        }
+        let reach = |t: Coord| {
+            let (df, dr) = (t.file - s.file, t.rank - s.rank);
+            if df.abs() == 1 && dr.abs() == 2 {
+                return true;
+            }
+            if (df, dr) == (0, 0) || !(df == 0 || dr == 0 || df.abs() == dr.abs()) {
+                return false;
+            }
+            let unit = (df.signum(), dr.signum());
+            let mut c = Coord { file: s.file + unit.0, rank: s.rank + unit.1 };
+            while c != t {
+                // 玉は k にいるので、k を通り抜けては動けない
+                if c == k || b.piece_at(c).is_some() {
+                    return false;
+                }
+                c = Coord { file: c.file + unit.0, rank: c.rank + unit.1 };
+            }
+            true
+        };
+        b.pieces().any(|(c, pc)| {
+            if pc.color != my_color || !b.attacks(c, k) {
+                return false;
+            }
+            match captured_sq {
+                Some(x) => x == c && reach(c),
+                None => all_squares().into_iter().any(|t| between(c, k, t) && reach(t)),
+            }
+        })
+    }
+}
 
 fn all_squares() -> std::collections::BTreeSet<Coord> {
     (1..=9)
@@ -1024,6 +1116,115 @@ mod tests {
         assert_eq!(t.foul_occupied("2h2f+"), None, "成れない場所での成りは空きマスでも反則");
     }
 
+    /// 規則 5（2026-12-10 ユーザー指摘）: 打ちの反則で 4四に相手の駒がいると分かった直後に ▲7七角打の王手。
+    /// 応手の後で ▲4四馬（2二→4四）が駒を取らずに着地できた = 4四の駒はその応手で動いた。4四の駒が玉でないなら、
+    /// その応手は 4四から王手を解消する手のはずだが、5五の玉への合駒の 6六へは 5五（玉）を通り抜けないと届かない。
+    /// なので玉は 4四にいて、そこから逃げた
+    #[test]
+    fn 王手の後で居ると分かっていた駒が動いていたら玉はそのマスにいた() {
+        const RULES_V8: u8 = KingCandidatesTight::RULE_CAPTURE
+            | KingCandidatesTight::RULE_CHECK
+            | KingCandidatesTight::RULE_MOVED
+            | KingCandidatesTight::RULE_FOUL_OCC;
+        let mine = |n: u32, usi: &str| Observation::MyMove { move_number: n, usi: usi.to_string(), captured: None };
+        let theirs = |n: u32| Observation::OpponentMoved { move_number: n, captured_my_piece_at: None };
+        let check = || Observation::Check { in_check: Color::Gote };
+        let mut log = ObservationLog::default();
+        log.record(mine(1, "7g7f"));
+        log.record(theirs(2));
+        log.record(Observation::MyMove { move_number: 3, usi: "8h2b+".to_string(), captured: Some(Role::Bishop) });
+        log.record(theirs(4));
+        log.record(mine(5, "1g1f"));
+        log.record(theirs(6));
+        log.record(mine(7, "9g9f"));
+        log.record(theirs(8));
+        // 王手を受けていない手番の角打ちが反則 = 4四に相手の駒がいる
+        log.record(Observation::MyFoul { move_number: 9, usi: "B*4d".to_string() });
+        log.record(mine(9, "B*7g"));
+        log.record(check());
+        let run = |rules: u8, log: &ObservationLog| {
+            let mut t = KingCandidatesTight::with_rules(Color::Sente, rules);
+            t.advance(log);
+            t.candidates(log, &immobile_opponent_pawns(Color::Sente, log))
+        };
+        // 王手の時点: 角の利きの 5五・4四（3三は 2二の馬の隣）
+        assert_eq!(run(KingCandidatesTight::RULES_ALL, &log), set(&["5e", "4d"]));
+        log.record(theirs(10));
+        log.record(mine(11, "2b4d"));
+        log.record(check());
+        let all = run(KingCandidatesTight::RULES_ALL, &log);
+        let v8 = run(RULES_V8, &log);
+        assert!(v8.contains(&sq("5e")), "規則 1〜4 では残る: {v8:?}");
+        assert!(all.is_subset(&v8));
+        let around: std::collections::BTreeSet<Coord> =
+            set(&["3c", "3d", "3e", "4c", "4e", "5c", "5d", "5e"]);
+        assert!(!all.is_empty() && all.is_subset(&around), "4四の玉が逃げた先だけ: {all:?}");
+    }
+
+    /// 規則 5 ②の判定（`resolvable_from`）を決まった盤で: 王手駒を取る応手・合駒・開き王手・両王手
+    #[test]
+    fn 王手を解消できる駒のマスだけ残す() {
+        use crate::shogi::Piece;
+        let me = Color::Sente;
+        let mine = |role| Some(Piece { color: me, role });
+        // ▲7七角打の王手、玉 5五
+        let mut cb = Position::empty(me);
+        cb.set(sq("5i"), mine(Role::King));
+        cb.set(sq("7g"), mine(Role::Bishop));
+        let drop = (sq("7g"), None, false);
+        let ok = |captured: Option<&str>, s: &str, k: &str| resolvable_from(&cb, me, drop, captured.map(sq), sq(s))(sq(k));
+        assert!(ok(None, "8f", "5e"), "8六の駒は 6六へ合駒できる（7六を通る）");
+        assert!(ok(Some("7g"), "8f", "5e"), "8六の駒は 7七の角を取れる");
+        assert!(!ok(Some("7g"), "9h", "5e"), "9八から 7七へは1手で届かない");
+        assert!(!ok(None, "9h", "5e"), "9八から 6六へは1手で届かない");
+        assert!(!ok(None, "4d", "5e"), "4四から 6六へは玉の 5五を通り抜けないと届かない");
+        assert!(!ok(None, "4d", "4d"), "そのマスの駒が玉の場合はこの判定の外");
+        assert!(ok(None, "6c", "5e"), "6三から 6六へは筋を下りて届く");
+        assert!(ok(None, "7d", "5e"), "7四から 6六へは桂の跳び（向きは両方数える）");
+        // 開き王手: 5六の駒が 4七へ動いて 5八の飛車の筋が開いた。玉 5三
+        let mut cb = Position::empty(me);
+        cb.set(sq("5i"), mine(Role::King));
+        cb.set(sq("5h"), mine(Role::Rook));
+        cb.set(sq("4g"), mine(Role::Silver));
+        let discover = (sq("4g"), Some(sq("5f")), false);
+        let ok = |s: &str, k: &str| resolvable_from(&cb, me, discover, None, sq(s))(sq(k));
+        assert!(ok("4d", "5c"), "4四から 5四へ合駒できる");
+        assert!(!ok("2i", "5c"), "2九からは 4七の銀に遮られて筋へ届かない");
+        // 両王手（角 7七・飛 5八、玉 5五）: どちらか1つを解消できれば残す（真の応手を落とさない弱めの条件）
+        let mut cb = Position::empty(me);
+        cb.set(sq("5i"), mine(Role::King));
+        cb.set(sq("5h"), mine(Role::Rook));
+        cb.set(sq("7g"), mine(Role::Bishop));
+        let ok = |s: &str| resolvable_from(&cb, me, (sq("7g"), None, false), None, sq(s))(sq("5e"));
+        assert!(ok("4f"), "4六から 5六（飛の筋）へ届く");
+        assert!(!ok("1a"), "1一からはどちらの筋へも届かない");
+    }
+
+    /// 規則 5 ①: いまも確かにいる相手の駒は王手の利きを遮る。打ちの反則で 5二が埋まっていると分かった直後の
+    /// ▲7四角打の王手では、5二の向こうの 4一には利きが届かない
+    #[test]
+    fn 居ると分かっている駒は王手の利きを遮る() {
+        let mine = |n: u32, usi: &str| Observation::MyMove { move_number: n, usi: usi.to_string(), captured: None };
+        let theirs = |n: u32| Observation::OpponentMoved { move_number: n, captured_my_piece_at: None };
+        let mut log = ObservationLog::default();
+        log.record(mine(1, "7g7f"));
+        log.record(theirs(2));
+        log.record(Observation::MyMove { move_number: 3, usi: "8h2b+".to_string(), captured: Some(Role::Bishop) });
+        log.record(theirs(4));
+        log.record(Observation::MyFoul { move_number: 5, usi: "B*5b".to_string() });
+        log.record(mine(5, "B*7d"));
+        log.record(Observation::Check { in_check: Color::Gote });
+        let run = |rules: u8| {
+            let mut t = KingCandidatesTight::with_rules(Color::Sente, rules);
+            t.advance(&log);
+            t.candidates(&log, &Default::default())
+        };
+        let base = run(KingCandidatesTight::RULES_ALL & !KingCandidatesTight::RULE_KNOWN_CHECK);
+        let all = run(KingCandidatesTight::RULES_ALL);
+        assert!(base.contains(&sq("4a")), "規則 5 なしでは 4一が残る: {base:?}");
+        assert!(!all.contains(&sq("4a")) && all.contains(&sq("5b")), "{all:?}");
+    }
+
     /// 規則 4 の健全性: 自玉の筋で最初の自駒が筋から外れる移動の反則は、ピンが原因かもしれないので使わない
     #[test]
     fn ピンされうる駒の反則は埋まった証拠にしない() {
@@ -1298,7 +1499,7 @@ mod tests {
         assert!(no_hand_fouls > 0, "持っていない駒の打ちの反則が無い");
     }
 
-    /// **健全性（規則 4、ランダム対局）**: 飛び駒の2マスの移動（遮られていれば反則）と打ちを混ぜたランダム対局で、
+    /// **健全性（規則 4・5、ランダム対局）**: 飛び駒の2マスの移動（遮られていれば反則）と打ちを混ぜたランダム対局で、
     /// 全規則の候補が両視点とも真の玉を落とさず、規則 1〜3 の候補より広くならない。規則 4 で絞れた局面があることも数える。
     /// `DEDUCE_KING_FUZZ_GAMES=5000 DEDUCE_KING_FUZZ_SEED=1 cargo test --release --lib 規則4はランダム対局で`
     #[test]
@@ -1318,9 +1519,12 @@ mod tests {
         let colors = [Color::Sente, Color::Gote];
         let drop_roles = [Role::Lance, Role::Knight, Role::Silver, Role::Gold, Role::Bishop, Role::Rook];
         let (mut checked, mut narrower, mut slider_fouls, mut promote_fouls) = (0usize, 0usize, 0usize, 0usize);
+        let mut narrower5 = 0usize;
+        let rules4 = KingCandidatesTight::RULES_ALL & !KingCandidatesTight::RULE_KNOWN_CHECK;
         for game in 0..games {
             let mut referee = Referee::new();
             let mut all = colors.map(KingCandidatesTight::latest);
+            let mut upto4 = colors.map(|c| KingCandidatesTight::with_rules(c, rules4));
             let mut base = colors.map(KingCandidatesTight::new);
             let mut locked = colors.map(ImmobilePawnsAlias::new);
             let mut step_no = 0u32;
@@ -1408,6 +1612,10 @@ mod tests {
                     let lk = locked[i].result();
                     let a = all[i].candidates(log, &lk);
                     let b = base[i].candidates(log, &lk);
+                    upto4[i].advance(log);
+                    let c4 = upto4[i].candidates(log, &lk);
+                    assert!(a.is_subset(&c4), "seed={seed} 局{game} 試行{step_no} {me:?}視点: 規則 1〜4 より広い");
+                    narrower5 += (a.len() < c4.len()) as usize;
                     let truth = referee.position().king_square(me.other()).expect("玉");
                     assert!(
                         a.contains(&truth),
@@ -1422,14 +1630,15 @@ mod tests {
             }
         }
         println!(
-            "検査 {checked} / 規則 4 で絞れた {narrower} / 飛び駒の2マスの反則 {slider_fouls}（うち成りの指定 {promote_fouls}）"
+            "検査 {checked} / 規則 4・5 で絞れた {narrower}（うち規則 5 {narrower5}） / 飛び駒の2マスの反則 {slider_fouls}（うち成りの指定 {promote_fouls}）"
         );
+        assert!(narrower5 > 0, "規則 5 で一度も絞れていない");
         assert!(slider_fouls > 0, "飛び駒の反則が起きていない");
         assert!(promote_fouls > 0, "成りを指定した飛び駒の反則が起きていない");
         assert!(narrower > 0, "規則 4 で一度も絞れていない");
     }
 
-    /// **健全性（規則 4、対局記録）**: 記録の真実を再生し、全決定点（反則を食った後）の両視点で、全規則の候補が
+    /// **健全性（規則 4・5、対局記録）**: 記録の真実を再生し、全決定点（反則を食った後）の両視点で、全規則の候補が
     /// 真の玉を落とさないこと・規則 1〜3 より広くならないことを確かめ、規則 4 で絞れた決定点を数える。
     /// `KING_RECORDS=<dir> cargo test --release --lib 規則4は対局記録で -- --ignored --nocapture`（既定は records/）
     #[test]
@@ -1443,6 +1652,8 @@ mod tests {
             .collect();
         files.sort();
         let (mut games, mut checked, mut narrower, mut removed) = (0usize, 0usize, 0usize, 0usize);
+        let (mut narrower5, mut removed5) = (0usize, 0usize);
+        let rules4 = KingCandidatesTight::RULES_ALL & !KingCandidatesTight::RULE_KNOWN_CHECK;
         let mut time = [std::time::Duration::ZERO; 2];
         for path in &files {
             let Some(end) = crate::truth_replay::load_end(&path.to_string_lossy()) else { continue };
@@ -1464,6 +1675,14 @@ mod tests {
                     let truth = d.pos.king_square(me.other()).expect("玉");
                     assert!(a.contains(&truth), "{} 決定点{} {me:?}視点: 真の玉を落とした", path.display(), d.decision_id);
                     assert!(a.is_subset(&b));
+                    let mut c = KingCandidatesTight::with_rules(me, rules4);
+                    c.advance(log);
+                    let c = c.candidates(log, &lk);
+                    assert!(a.is_subset(&c));
+                    if a.len() < c.len() {
+                        narrower5 += 1;
+                        removed5 += c.len() - a.len();
+                    }
                     if a.len() < b.len() {
                         narrower += 1;
                         removed += b.len() - a.len();
@@ -1472,10 +1691,11 @@ mod tests {
                 }
             });
         }
-        println!("{games}局 / 検査 {checked} / 規則 4 で絞れた {narrower}（落としたマス 計{removed}）");
+        println!("{games}局 / 検査 {checked} / 規則 4・5 で絞れた {narrower}（落としたマス 計{removed}）");
+        println!("うち規則 5（規則 1〜4 より）で絞れた {narrower5}（落としたマス 計{removed5}）");
         // 先頭からたどり直す時間（エンコーダは続きだけ食わせるので、1手番あたりはこれよりずっと小さい）
         println!(
-            "先頭からたどり直す時間 / 決定点: 規則 1〜4 {:.1}µs, 規則 1〜3 {:.1}µs",
+            "先頭からたどり直す時間 / 決定点: 規則 1〜5 {:.1}µs, 規則 1〜3 {:.1}µs",
             time[0].as_secs_f64() * 1e6 / checked as f64,
             time[1].as_secs_f64() * 1e6 / checked as f64
         );
