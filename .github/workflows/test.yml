@@ -96,3 +96,10 @@ jobs:
         env:
           FROZEN_IDENTITY_ALL: ${{ inputs.full_identity && '1' || '0' }}
         run: cargo test --release --locked --lib rl凍結版は元の重みと同じ手を指す -- --nocapture
+
+      # 棋譜の検討（review.rs）のテストのうち本番のネット（192ch）で推論する2本は debug から外し
+      # （`#[cfg_attr(debug_assertions, ignore)]`）、ここで release で回す。debug では1本で
+      # 約11分かかり、Test のステップが 8分 → 13分に伸びてジョブの 20分を超えていた
+      # （2026-12-12。release では2本で約9秒）。上のステップのビルドを使い回す
+      - name: Review analysis (release)
+        run: cargo test --release --locked --lib review::tests

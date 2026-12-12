@@ -763,6 +763,9 @@ mod tests {
     }
 
     #[test]
+    // 本番の 192ch のネットで推論するので debug では 1本 10分を超える（release では数秒）。
+    // CI は test.yml の release のステップで回す
+    #[cfg_attr(debug_assertions, ignore = "release 専用（debug では推論が重い）")]
     fn 神視点と手番側の視点で評価できる() {
         let net = load_net(DEFAULT_NET).unwrap();
         let g = game(r#"{"moves":[{"usi":"7g7f","byColor":"sente"},{"usi":"3c3d","byColor":"gote"}]}"#);
@@ -795,6 +798,9 @@ mod tests {
     }
 
     #[test]
+    // 本番の 192ch のネットで推論するので debug では 1本 10分を超える（release では数秒）。
+    // CI は test.yml の release のステップで回す
+    #[cfg_attr(debug_assertions, ignore = "release 専用（debug では推論が重い）")]
     fn 実際の反則は神視点で反則として数える() {
         let net = load_net(DEFAULT_NET).unwrap();
         // 先手の 2二角成 の試行（7六歩・3四歩の後なら合法なので、その前に角道を止めた形: 初手で試す）

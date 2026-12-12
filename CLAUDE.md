@@ -44,6 +44,9 @@
   `frozen::SHARED_MODEL_PINS` がファイル全体を sha256 しているので、テストの
   定数だけを直しても pin 更新が要り、ランタイム挙動は不変なのに v12〜v14 の
   `behavior_fingerprint` が変わる（workflow 側で解決すればこの副作用はゼロ）
+  **本番のネットで推論する重いテストも同じ扱い**: `#[cfg_attr(debug_assertions, ignore)]` を付けて
+  test.yml の release のステップで回す（凍結版の同一性・`review::tests` の2本。review の1本は debug で
+  約11分かかりジョブの 20分を超えていた、2026-12-12）。debug の Test のステップは約8分
 - `cargo test --release -- --ignored` — 遅い検証（shogi.rs の perft depth 4/5）
 - `cargo run --release --bin arena -- [対局数] [候補] [基準1] [基準2] ...` — 戦略同士の対戦。
   基準を複数並べるとガントレット。**戦略の変更は必ずこれで凍結版ガントレットに
