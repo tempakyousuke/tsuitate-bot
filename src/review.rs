@@ -96,6 +96,7 @@ macro_rules! frozen_review_net {
     };
 }
 
+frozen_review_net!(Distill8V2, rl_distill8_v2, "rl_distill8_v2.bin");
 frozen_review_net!(Distill8V1, rl_distill8_v1, "rl_distill8_v1.bin");
 frozen_review_net!(Scratch7wV4, rl_scratch7w_v4, "rl_scratch7w_v4.bin");
 
@@ -127,11 +128,12 @@ impl ReviewNet for CurrentNet {
 }
 
 /// 既定のネット（最新の凍結版）
-pub const DEFAULT_NET: &str = "rl_distill8_v1";
+pub const DEFAULT_NET: &str = "rl_distill8_v2";
 
-/// ネットを名前で読む: 凍結版の名前（`rl_distill8_v1` / `rl_scratch7w_v4`）か `rl_policy:<パス>`
+/// ネットを名前で読む: 凍結版の名前（`rl_distill8_v2` / `rl_distill8_v1` / `rl_scratch7w_v4`）か `rl_policy:<パス>`
 pub fn load_net(name: &str) -> Result<Box<dyn ReviewNet>, String> {
     match name {
+        "rl_distill8_v2" => Ok(Box::new(Distill8V2::load()?)),
         "rl_distill8_v1" => Ok(Box::new(Distill8V1::load()?)),
         "rl_scratch7w_v4" => Ok(Box::new(Scratch7wV4::load()?)),
         _ => {
