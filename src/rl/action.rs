@@ -337,8 +337,8 @@ struct CheckerHyp {
 ///    移動 F→T が反則になる原因は、(a) T で王手を解消しない（王手駒を取らず合駒にもならない。両王手を含む）、
 ///    (b) F が空いて別の筋が開く（ピン）、(c) 途中のマスに相手の駒がいる、のどれか（T に相手の駒がいれば
 ///    駒取りで、自駒は候補生成が落とし済み）。1マスの移動か桂跳びなら (c) は無く、F が玉の筋で最初の自駒
-///    でない・F のすぐ先が盤の外か自駒・その向きに利く飛び駒が相手に残りえない（自分の盤上と持ち駒で
-///    総数を使い切った）・移動が同じ筋の上、のどれかなら (b) も無い。残る (a) は T だけで決まる
+///    でない・F のすぐ先が盤の外か自駒・その向きに利く飛び駒が相手の盤上にいえない（盤上の駒数の上界が 0。
+///    上界は保有数 − 持ち駒の下界で、エンコーダ v8 の `opp_board` と同じ）・移動が同じ筋の上、のどれかなら (b) も無い。残る (a) は T だけで決まる
 ///    （単王手なら T で王手駒を取るか合駒になるかで、どの駒が T へ来ても同じ。両王手なら玉以外の手は
 ///    すべて反則）ので、**T への玉以外の移動と T への打ちは全部反則**。打ちは駒を取れないので、T で
 ///    王手を解消しないなら打っても解消しない。玉の手は対象外（玉の逃げは移動先の利きで決まる別の話）
@@ -584,7 +584,7 @@ impl Deduction {
             None
         };
         let dead_targets = if mask_version >= 9 && view.you_in_check {
-            Self::dead_targets(view, foul_tried, candidates)
+            Self::dead_targets(view, log, foul_tried, candidates)
         } else {
             None
         };
@@ -602,6 +602,7 @@ impl Deduction {
     /// 王手中の反則のうち、原因が「移動先で王手を解消しない」と確定するものの移動先（上の doc の 5）
     fn dead_targets(
         view: &PlayerView,
+        log: &ObservationLog,
         foul_tried: &HashSet<String>,
         candidates: &HashSet<String>,
     ) -> Option<(Coord, HashSet<Coord>)> {
@@ -613,12 +614,18 @@ impl Deduction {
             .and_then(|p| parse_usi_square(&p.square))?;
         let own: HashSet<Coord> = view.your_pieces.iter().filter_map(|p| parse_usi_square(&p.square)).collect();
         let opponent = view.your_color.other();
-        let roles = possible_opponent_roles(&view.your_pieces, &view.your_hand);
-        // 玉から d の向きの筋の上の飛び駒が玉へ利きうるか（相手の飛び駒の向きは −d）
-        let slider_along = |d: (i8, i8)| {
-            roles
-                .iter()
-                .any(|&r| rays(r).iter().any(|&u| orient(u, opponent) == (-d.0, -d.1)))
+        // 相手の盤上に残りうる飛び駒（盤上の駒数の上界が 1 以上の駒種。成駒も同じ枠で数える）。
+        // ログを先頭から辿るので、ピンを疑う反則があるときだけ求める
+        let mut board_upper: Option<[u32; 7]> = None;
+        let mut slider_along = |d: (i8, i8)| {
+            let upper = *board_upper.get_or_insert_with(|| crate::rl::encode::opp_board_upper(view, log));
+            [Role::Lance, Role::Bishop, Role::Rook].into_iter().any(|base| {
+                let on_board = hand_index(base).is_some_and(|i| upper[i] > 0);
+                on_board
+                    && std::iter::once(base)
+                        .chain(promote_role(base))
+                        .any(|r| rays(r).iter().any(|&u| orient(u, opponent) == (-d.0, -d.1)))
+            })
         };
         for usi in foul_tried.iter().filter(|u| candidates.contains(*u)) {
             let Some(ShogiMove::Board { from, to, .. }) = parse_usi(usi) else { continue };
@@ -1557,6 +1564,13 @@ mod tests {
         // 5八金は玉の横の筋で最初の自駒（先に盤がある）→ 5八→5九 の反則はピンでありうる
         let tried: HashSet<String> = ["5h5i"].iter().map(|s| s.to_string()).collect();
         assert!(allowed(&view, &log, &tried, "6i5i"), "6i5i は残す");
+        // 飛車2枚が自分の持ち駒なら、横の筋で 5八金をピンできる駒が相手の盤上にいない
+        let no_rook = view_from_sfen(
+            "ln5nl/4p4/1pp5p/p3kP1p1/6p2/P1PP5/1PsSP1PPP/2SKG4/LN1G2+bNL",
+            Color::Sente,
+            &[(Role::Gold, 2), (Role::Bishop, 1), (Role::Rook, 2)],
+        );
+        assert!(!allowed(&no_rook, &log, &tried, "6i5i"), "飛車が盤上にいえなければ 6i5i は確定反則");
         // 6七銀は玉の縦の筋で最初の自駒だが、すぐ先の 6六が自駒なのでピンされえない → 5六では王手を解消しない
         let tried: HashSet<String> = ["6g5f"].iter().map(|s| s.to_string()).collect();
         assert!(!allowed(&view, &log, &tried, "5g5f"), "5g5f は確定反則");
