@@ -243,6 +243,7 @@ pub fn make_seeded(name: &str, seed: u64) -> Option<Box<dyn Strategy + Send>> {
         "rl_scratch7w_v3" => Some(Box::new(crate::frozen::rl_scratch7w_v3::RlScratch7wV3::with_seed(seed))),
         "rl_scratch7w_v4" => Some(Box::new(crate::frozen::rl_scratch7w_v4::RlScratch7wV4::with_seed(seed))),
         "rl_distill8_v1" => Some(Box::new(crate::frozen::rl_distill8_v1::RlDistill8V1::with_seed(seed))),
+        "rl_distill8_v2" => Some(Box::new(crate::frozen::rl_distill8_v2::RlDistill8V2::with_seed(seed))),
         "rl_scratch8w_v1" => Some(Box::new(crate::frozen::rl_scratch8w_v1::RlScratch8wV1::with_seed(seed))),
         "rl_scratch8wall_v1" => Some(Box::new(crate::frozen::rl_scratch8wall_v1::RlScratch8wallV1::with_seed(seed))),
         "rl_scratch8wbook2_v1" => Some(Box::new(crate::frozen::rl_scratch8wbook2_v1::RlScratch8wbook2V1::with_seed(seed))),
@@ -422,6 +423,7 @@ pub fn make(name: &str) -> Option<Box<dyn Strategy + Send>> {
         "rl_scratch7w_v3" => Some(Box::new(crate::frozen::rl_scratch7w_v3::RlScratch7wV3::new())),
         "rl_scratch7w_v4" => Some(Box::new(crate::frozen::rl_scratch7w_v4::RlScratch7wV4::new())),
         "rl_distill8_v1" => Some(Box::new(crate::frozen::rl_distill8_v1::RlDistill8V1::new())),
+        "rl_distill8_v2" => Some(Box::new(crate::frozen::rl_distill8_v2::RlDistill8V2::new())),
         "rl_scratch8w_v1" => Some(Box::new(crate::frozen::rl_scratch8w_v1::RlScratch8wV1::new())),
         "rl_scratch8wall_v1" => Some(Box::new(crate::frozen::rl_scratch8wall_v1::RlScratch8wallV1::new())),
         "rl_scratch8wbook2_v1" => Some(Box::new(crate::frozen::rl_scratch8wbook2_v1::RlScratch8wbook2V1::new())),
@@ -450,7 +452,7 @@ pub fn make(name: &str) -> Option<Box<dyn Strategy + Send>> {
 
 /// 序盤の定跡を内蔵した凍結版（`rl_scratch*` の多く）。`make_without_builtin_opening` が定跡を外せる版の全量で、
 /// 凍結ファイルに `pub mod forced` を持つ版と一致することをテストで検査する
-pub const BUILTIN_OPENING_VERSIONS: &[&str] = &["rl_distill8_v1", "rl_scratch5_v1", "rl_scratch5_v2", "rl_scratch6_v1", "rl_scratch6_v2", "rl_scratch6w_v1", "rl_scratch6w_v2", "rl_scratch7w_v1", "rl_scratch7w_v2", "rl_scratch7w_v3", "rl_scratch7w_v4", "rl_scratch7wb8_v1", "rl_scratch8w_v1", "rl_scratch8wall_v1", "rl_scratch8wbook2_v1", "rl_scratch_v1", "rl_scratch_v2"];
+pub const BUILTIN_OPENING_VERSIONS: &[&str] = &["rl_distill8_v1", "rl_distill8_v2", "rl_scratch5_v1", "rl_scratch5_v2", "rl_scratch6_v1", "rl_scratch6_v2", "rl_scratch6w_v1", "rl_scratch6w_v2", "rl_scratch7w_v1", "rl_scratch7w_v2", "rl_scratch7w_v3", "rl_scratch7w_v4", "rl_scratch7wb8_v1", "rl_scratch8w_v1", "rl_scratch8wall_v1", "rl_scratch8wbook2_v1", "rl_scratch_v1", "rl_scratch_v2"];
 
 /// `make` と同じ戦略から、**凍結版が内蔵する序盤の定跡だけを外した**もの（中の方策ネットそのもの）。
 /// 定跡を内蔵しない戦略は `make` と同じ。
@@ -462,6 +464,7 @@ pub const BUILTIN_OPENING_VERSIONS: &[&str] = &["rl_distill8_v1", "rl_scratch5_v
 pub fn make_without_builtin_opening(name: &str) -> Option<Box<dyn Strategy + Send>> {
     let s: Box<dyn Strategy + Send> = match name {
         "rl_distill8_v1" => Box::new(crate::frozen::rl_distill8_v1::RlDistill8V1Net::new()),
+        "rl_distill8_v2" => Box::new(crate::frozen::rl_distill8_v2::RlDistill8V2Net::new()),
         "rl_scratch5_v1" => Box::new(crate::frozen::rl_scratch5_v1::RlScratch5V1Net::new()),
         "rl_scratch5_v2" => Box::new(crate::frozen::rl_scratch5_v2::RlScratch5V2Net::new()),
         "rl_scratch6_v1" => Box::new(crate::frozen::rl_scratch6_v1::RlScratch6V1Net::new()),
