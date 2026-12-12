@@ -37,7 +37,9 @@ use crate::shogi::{
 /// 6 = 打ち歩詰めを否定できる歩打ちの反則からも占有を推定する。
 /// 7 = 飛び駒反則の同方向の先と、移動前から王手になる開き王手仮説を除く。
 /// 8 = 相手が保有し得る駒種の利きで、王手駒候補全体を絞る。
-pub const MASK_VERSION: u32 = 8;
+/// 9 = 王手中に、移動元が開き王手を生みえない1マスの移動・桂跳びが反則なら、同じ移動先への
+///     玉以外の移動と打ちを除く（王手を解消するかは移動先だけで決まる）。
+pub const MASK_VERSION: u32 = 9;
 
 pub const NUM_SQUARES: usize = 81;
 /// 方向×距離 64 ＋ 桂 2
@@ -331,6 +333,15 @@ struct CheckerHyp {
 ///    - 玉の手: h が2マス以上離れた筋の上（＝その方向へ利く飛び駒）で、移動先が同じ筋の上
 ///      （h の側へ1マス、または玉の真後ろ）。玉が動くと元のマスが空くので真後ろも利きの中。
 ///      h が隣接・桂のときは駒種が分からないので玉の手は落とさない
+/// 5. **王手中に、王手を解消しないと確定した移動先**（`dead_targets`、マスクv9〜）: 王手中の玉以外の
+///    移動 F→T が反則になる原因は、(a) T で王手を解消しない（王手駒を取らず合駒にもならない。両王手を含む）、
+///    (b) F が空いて別の筋が開く（ピン）、(c) 途中のマスに相手の駒がいる、のどれか（T に相手の駒がいれば
+///    駒取りで、自駒は候補生成が落とし済み）。1マスの移動か桂跳びなら (c) は無く、F が玉の筋で最初の自駒
+///    でない・F のすぐ先が盤の外か自駒・その向きに利く飛び駒が相手の盤上にいえない（盤上の駒数の上界が 0。
+///    上界は保有数 − 持ち駒の下界で、エンコーダ v8 の `opp_board` と同じ）・移動が同じ筋の上、のどれかなら (b) も無い。残る (a) は T だけで決まる
+///    （単王手なら T で王手駒を取るか合駒になるかで、どの駒が T へ来ても同じ。両王手なら玉以外の手は
+///    すべて反則）ので、**T への玉以外の移動と T への打ちは全部反則**。打ちは駒を取れないので、T で
+///    王手を解消しないなら打っても解消しない。玉の手は対象外（玉の逃げは移動先の利きで決まる別の話）
 struct Deduction {
     twins: HashSet<String>,
     /// 相手の駒がいると確定したマス（直前に取られたマスを含む）
@@ -341,6 +352,8 @@ struct Deduction {
     failed_ray_beyond: Vec<(Coord, (i8, i8), i8)>,
     check: Option<(Coord, Vec<CheckerHyp>)>,
     king_return: Option<Coord>,
+    /// 王手中: 自玉のマスと、王手を解消しないと確定した移動先（玉以外の移動・打ちを落とす）
+    dead_targets: Option<(Coord, HashSet<Coord>)>,
 }
 
 const ALL_DIRS: [(i8, i8); 8] = [
@@ -570,6 +583,11 @@ impl Deduction {
         } else {
             None
         };
+        let dead_targets = if mask_version >= 9 && view.you_in_check {
+            Self::dead_targets(view, log, foul_tried, candidates)
+        } else {
+            None
+        };
         Deduction {
             twins,
             occupied,
@@ -577,7 +595,68 @@ impl Deduction {
             failed_ray_beyond,
             check,
             king_return,
+            dead_targets,
         }
+    }
+
+    /// 王手中の反則のうち、原因が「移動先で王手を解消しない」と確定するものの移動先（上の doc の 5）
+    fn dead_targets(
+        view: &PlayerView,
+        log: &ObservationLog,
+        foul_tried: &HashSet<String>,
+        candidates: &HashSet<String>,
+    ) -> Option<(Coord, HashSet<Coord>)> {
+        let mut dead = HashSet::new();
+        let king = view
+            .your_pieces
+            .iter()
+            .find(|p| p.role == Role::King)
+            .and_then(|p| parse_usi_square(&p.square))?;
+        let own: HashSet<Coord> = view.your_pieces.iter().filter_map(|p| parse_usi_square(&p.square)).collect();
+        let opponent = view.your_color.other();
+        // 相手の盤上に残りうる飛び駒（盤上の駒数の上界が 1 以上の駒種。成駒も同じ枠で数える）。
+        // ログを先頭から辿るので、ピンを疑う反則があるときだけ求める
+        let mut board_upper: Option<[u32; 7]> = None;
+        let mut slider_along = |d: (i8, i8)| {
+            let upper = *board_upper.get_or_insert_with(|| crate::rl::encode::opp_board_upper(view, log));
+            [Role::Lance, Role::Bishop, Role::Rook].into_iter().any(|base| {
+                let on_board = hand_index(base).is_some_and(|i| upper[i] > 0);
+                on_board
+                    && std::iter::once(base)
+                        .chain(promote_role(base))
+                        .any(|r| rays(r).iter().any(|&u| orient(u, opponent) == (-d.0, -d.1)))
+            })
+        };
+        for usi in foul_tried.iter().filter(|u| candidates.contains(*u)) {
+            let Some(ShogiMove::Board { from, to, .. }) = parse_usi(usi) else { continue };
+            if from == king || !own.contains(&from) {
+                continue;
+            }
+            let (df, dr) = (to.file - from.file, to.rank - from.rank);
+            let one_step = df.abs().max(dr.abs()) == 1;
+            let knight = df.abs() == 1 && dr.abs() == 2;
+            if !(one_step || knight) {
+                continue;
+            }
+            // F が玉の筋 d の上で、玉との間に自駒が無く、F のすぐ先が盤の上で自駒でなく、その向きに利く
+            // 飛び駒が相手に残りうるなら、F が空くと筋が開きうる（ピン）。ただし T も同じ筋の上なら筋は塞がったまま
+            let pinnable = ALL_DIRS.iter().any(|&d| {
+                let mut c = step(king, d, 1);
+                while on_board(c) && !own.contains(&c) {
+                    c = step(c, d, 1);
+                }
+                let beyond = step(from, d, 1);
+                if c != from || !on_board(beyond) || own.contains(&beyond) || !slider_along(d) {
+                    return false;
+                }
+                let on_line = (1..=8).any(|k| step(king, d, k) == to);
+                !on_line
+            });
+            if !pinnable {
+                dead.insert(to);
+            }
+        }
+        (!dead.is_empty()).then_some((king, dead))
     }
 
     fn checked_king_origin(log: &ObservationLog, color: Color, king: Coord, captured_at: Coord) -> Option<Coord> {
@@ -641,6 +720,15 @@ impl Deduction {
                 return true;
             }
         }
+        if let Some((king, dead)) = &self.dead_targets {
+            let dead_target = match *mv {
+                ShogiMove::Board { from, to, .. } => from != *king && dead.contains(&to),
+                ShogiMove::Drop { to, .. } => dead.contains(&to),
+            };
+            if dead_target {
+                return true;
+            }
+        }
         let Some((king, hyps)) = &self.check else {
             return false;
         };
@@ -651,6 +739,7 @@ impl Deduction {
         if is_king && self.king_return == Some(to) {
             return true;
         }
+
         hyps.iter().all(|h| {
             if is_king {
                 if to == h.square {
@@ -1437,6 +1526,94 @@ mod tests {
         for usi in ["4d3c", "7h7a", "4d2b"] {
             assert!(allowed(&view, &log, &tried, usi), "{usi} は残す");
         }
+    }
+
+    /// 王手中に 6九金→5九 が反則 → 5九では王手を解消しないので、5八金→5九・5九への打ちも反則
+    /// （実戦: 7七の銀の王手に 5九金を2回試した）。玉の手・別のマスへの手は残す
+    #[test]
+    fn v9_王手中に反則した移動先へは別の駒でも動かさない() {
+        let view = view_from_sfen(
+            "ln5nl/4pr3/1pp5p/p3kP1p1/6p2/P1PP5/1PsSP1PPP/2SKG4/LN1G2+bNL",
+            Color::Sente,
+            &[(Role::Gold, 2), (Role::Bishop, 1)],
+        );
+        let log = check_log(None, Color::Sente);
+        let tried: HashSet<String> = ["6i5i"].iter().map(|s| s.to_string()).collect();
+        for usi in ["5h5i", "G*5i", "B*5i"] {
+            assert!(!allowed(&view, &log, &tried, usi), "{usi} は確定反則");
+        }
+        // 王手駒（7七の銀）を取る手・玉の手は残す
+        for usi in ["7h7g", "6h7g", "6h5i"] {
+            assert!(allowed(&view, &log, &tried, usi), "{usi} は残す");
+        }
+        // マスクv8までは落とさない
+        let candidates = candidate_usis(&view).into_iter().collect();
+        let d8 = Deduction::new(&view, &log, &tried, &candidates, 8);
+        assert!(!d8.rules_out("5h5i", &parse_usi("5h5i").unwrap()));
+    }
+
+    /// 移動元が開き王手を生みうる反則（ピンの可能性）や2マス以上の移動の反則では、移動先を確定させない
+    #[test]
+    fn v9_ピンされうる駒や飛び越えうる移動の反則では移動先を落とさない() {
+        let view = view_from_sfen(
+            "ln5nl/4pr3/1pp5p/p3kP1p1/6p2/P1PP5/1PsSP1PPP/2SKG4/LN1G2+bNL",
+            Color::Sente,
+            &[(Role::Gold, 2), (Role::Bishop, 1)],
+        );
+        let log = check_log(None, Color::Sente);
+        // 5八金は玉の横の筋で最初の自駒（先に盤がある）→ 5八→5九 の反則はピンでありうる
+        let tried: HashSet<String> = ["5h5i"].iter().map(|s| s.to_string()).collect();
+        assert!(allowed(&view, &log, &tried, "6i5i"), "6i5i は残す");
+        // 飛車2枚が自分の持ち駒なら、横の筋で 5八金をピンできる駒が相手の盤上にいない
+        let no_rook = view_from_sfen(
+            "ln5nl/4p4/1pp5p/p3kP1p1/6p2/P1PP5/1PsSP1PPP/2SKG4/LN1G2+bNL",
+            Color::Sente,
+            &[(Role::Gold, 2), (Role::Bishop, 1), (Role::Rook, 2)],
+        );
+        assert!(!allowed(&no_rook, &log, &tried, "6i5i"), "飛車が盤上にいえなければ 6i5i は確定反則");
+        // 6七銀は玉の縦の筋で最初の自駒だが、すぐ先の 6六が自駒なのでピンされえない → 5六では王手を解消しない
+        let tried: HashSet<String> = ["6g5f"].iter().map(|s| s.to_string()).collect();
+        assert!(!allowed(&view, &log, &tried, "5g5f"), "5g5f は確定反則");
+        // 2マス以上の移動の反則は途中の遮りでありうる
+        let view = view_from_sfen("4k4/9/9/9/1R7/9/9/9/4K4", Color::Sente, &[(Role::Gold, 1)]);
+        let tried: HashSet<String> = ["8e5e"].iter().map(|s| s.to_string()).collect();
+        assert!(allowed(&view, &log, &tried, "G*5e"), "G*5e は残す");
+    }
+
+    /// 後手番の香の向き: 先手の香は下から上へしか利かないので、後手玉の上の筋はピンされえない
+    #[test]
+    fn v9_後手番では上の筋を香でピンできない() {
+        let view = view_from_sfen(
+            "4K4/9/5g3/4g4/4k1g2/4g4/9/9/9",
+            Color::Gote,
+            &[(Role::Rook, 2), (Role::Bishop, 2)],
+        );
+        let log = check_log(None, Color::Gote);
+        let none = HashSet::new();
+        assert!(allowed(&view, &log, &none, "4c4d"), "反則の前は 4c4d を残す");
+        assert!(allowed(&view, &log, &none, "3e4f"), "反則の前は 3e4f を残す");
+        // 上の 5四金は香にピンされえない → 4四では王手を解消しない
+        let tried: HashSet<String> = ["5d4d"].iter().map(|s| s.to_string()).collect();
+        assert!(!allowed(&view, &log, &tried, "4c4d"), "4c4d は確定反則");
+        // 下の 5六金は先手の香にピンされうる → 4六は落とさない
+        let tried: HashSet<String> = ["5f4f"].iter().map(|s| s.to_string()).collect();
+        assert!(allowed(&view, &log, &tried, "3e4f"), "3e4f は残す");
+    }
+
+    /// 桂跳びの反則と、同じ筋の上への移動の反則も根拠にする
+    #[test]
+    fn v9_桂跳びと筋の上の移動の反則から移動先を落とす() {
+        // 4九桂は玉の斜め下で先が盤の外 → 4九桂→5七 の反則で 5七は王手を解消しない
+        let view = view_from_sfen("4k4/9/9/9/9/9/9/3GK4/5N3", Color::Sente, &[]);
+        let log = check_log(None, Color::Sente);
+        assert!(allowed(&view, &log, &HashSet::new(), "6h5g"), "反則の前は 6h5g を残す");
+        let tried: HashSet<String> = ["4i5g"].iter().map(|s| s.to_string()).collect();
+        assert!(!allowed(&view, &log, &tried, "6h5g"), "6h5g は確定反則");
+        // 5七金は玉の縦の筋で最初の自駒だが、5八へは同じ筋の上の移動なので筋は開かない
+        let view = view_from_sfen("4k4/9/9/9/9/9/3SG4/9/4K4", Color::Sente, &[]);
+        assert!(allowed(&view, &log, &HashSet::new(), "6g5h"), "反則の前は 6g5h を残す");
+        let tried: HashSet<String> = ["5g5h"].iter().map(|s| s.to_string()).collect();
+        assert!(!allowed(&view, &log, &tried, "6g5h"), "6g5h は確定反則");
     }
 
     /// 王手中でないときの歩以外の打ちの反則 → 打ち先に相手の駒がいると確定する

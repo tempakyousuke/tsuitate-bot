@@ -323,6 +323,59 @@ fn put_foul(p: &mut Planes, base: usize, merged: Option<usize>, usi: &str, v: f3
     }
 }
 
+/// 相手の盤上の駒数の上界（駒種別、成りは戻す。`HAND_ROLES` 順）。エンコーダ v8 の `opp_board` の上界と同じ値:
+/// 保有数 − 持ち駒の下界。持ち駒の下界は「取られたら +1、相手が駒を取らない手を指したら −1」で、履歴が欠けていたら 0
+/// （上界は保有数に戻る）。行動マスク v9 のピンの判定が使う
+pub(crate) fn opp_board_upper(view: &PlayerView, log: &ObservationLog) -> [u32; 7] {
+    let mut mine = [0u32; 7];
+    for piece in &view.your_pieces {
+        if let Some(i) = hand_index(unpromote_role(piece.role)) {
+            mine[i] += 1;
+        }
+    }
+    let mut hold = [0u32; 7];
+    for (i, role) in HAND_ROLES.iter().enumerate() {
+        let n = view.your_hand.get(role).copied().unwrap_or(0);
+        hold[i] = ROLE_TOTAL[i].saturating_sub(mine[i] + n);
+    }
+    let mut model = GameModel::new(view.your_color);
+    let mut hand_lo = [0u32; 7];
+    for event in log.events() {
+        let lost_before = model.lost_pieces().len();
+        model.apply(event);
+        if let Observation::OpponentMoved { captured_my_piece_at, .. } = event {
+            match model.lost_pieces().get(lost_before) {
+                Some(&(_, role)) => {
+                    if let Some(i) = hand_index(unpromote_role(role)) {
+                        hand_lo[i] += 1;
+                    }
+                }
+                None if captured_my_piece_at.is_none() => {
+                    for n in &mut hand_lo {
+                        *n = n.saturating_sub(1);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    let lost_counted = history_consistent(&model, view) && moves_contiguous(log, view.move_number);
+    let mut lost = [0u32; 7];
+    for &(_, role) in model.lost_pieces() {
+        if let Some(i) = hand_index(unpromote_role(role)) {
+            lost[i] += 1;
+        }
+    }
+    let mut upper = hold;
+    if lost_counted {
+        for i in 0..7 {
+            // 持ち駒の下界は持ち駒の上界（取られた数と保有数の小さいほう）を超えない
+            upper[i] = hold[i] - hand_lo[i].min(lost[i].min(hold[i]));
+        }
+    }
+    upper
+}
+
 /// 観測ログから再構成した自分側（盤上・持ち駒）が視界と一致するか
 fn history_consistent(model: &GameModel, view: &PlayerView) -> bool {
     if !model.consistent() {
@@ -2395,6 +2448,7 @@ mod tests {
                 assert_eq!(&v5[..v4.len()], &v4[..], "v5 の前半は v4 と同じ");
                 assert!(v5.iter().all(|v| v.is_finite() && (0.0..=3.0).contains(v)));
                 let pos = referee.position();
+                let board_upper = opp_board_upper(&view, log);
                 for (i, &role) in HAND_ROLES.iter().enumerate() {
                     let got = plane(&v3, E_HAND + i)[0] * ROLE_TOTAL[i] as f32;
                     assert!(plane(&v3, E_HAND + i).iter().all(|&v| v == plane(&v3, E_HAND + i)[0]), "全面に放送");
@@ -2426,6 +2480,11 @@ mod tests {
                     let board = (hold - hand) as f32;
                     assert!((lo - (hold - want) as f32).abs() < 1e-4, "game {game} {side:?} {role:?}: 盤上の下界 {lo}");
                     assert!((hi - (hold - lo_hand) as f32).abs() < 1e-4, "game {game} {side:?} {role:?}: 盤上の上界 {hi}");
+                    // 行動マスク v9 が使う `opp_board_upper` は、このプレーンと同じ値
+                    assert!(
+                        (board_upper[i] as f32 - hi).abs() < 1e-4,
+                        "game {game} {side:?} {role:?}: opp_board_upper がプレーンの上界 {hi} と違う"
+                    );
                     assert!(lo <= board + 1e-4 && board <= hi + 1e-4, "game {game} {side:?} {role:?}: {lo} ≤ {board} ≤ {hi}");
                     n_board_lo += (lo > 0.0) as u32;
                     n_board_hi += (lo_hand > 0) as u32;
