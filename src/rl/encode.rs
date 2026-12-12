@@ -2448,6 +2448,7 @@ mod tests {
                 assert_eq!(&v5[..v4.len()], &v4[..], "v5 の前半は v4 と同じ");
                 assert!(v5.iter().all(|v| v.is_finite() && (0.0..=3.0).contains(v)));
                 let pos = referee.position();
+                let board_upper = opp_board_upper(&view, log);
                 for (i, &role) in HAND_ROLES.iter().enumerate() {
                     let got = plane(&v3, E_HAND + i)[0] * ROLE_TOTAL[i] as f32;
                     assert!(plane(&v3, E_HAND + i).iter().all(|&v| v == plane(&v3, E_HAND + i)[0]), "全面に放送");
@@ -2481,7 +2482,7 @@ mod tests {
                     assert!((hi - (hold - lo_hand) as f32).abs() < 1e-4, "game {game} {side:?} {role:?}: 盤上の上界 {hi}");
                     // 行動マスク v9 が使う `opp_board_upper` は、このプレーンと同じ値
                     assert!(
-                        (opp_board_upper(&view, log)[i] as f32 - hi).abs() < 1e-4,
+                        (board_upper[i] as f32 - hi).abs() < 1e-4,
                         "game {game} {side:?} {role:?}: opp_board_upper がプレーンの上界 {hi} と違う"
                     );
                     assert!(lo <= board + 1e-4 && board <= hi + 1e-4, "game {game} {side:?} {role:?}: {lo} ≤ {board} ≤ {hi}");

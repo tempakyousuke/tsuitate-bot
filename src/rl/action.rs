@@ -1580,6 +1580,42 @@ mod tests {
         assert!(allowed(&view, &log, &tried, "G*5e"), "G*5e は残す");
     }
 
+    /// 後手番の香の向き: 先手の香は下から上へしか利かないので、後手玉の上の筋はピンされえない
+    #[test]
+    fn v9_後手番では上の筋を香でピンできない() {
+        let view = view_from_sfen(
+            "4K4/9/5g3/4g4/4k1g2/4g4/9/9/9",
+            Color::Gote,
+            &[(Role::Rook, 2), (Role::Bishop, 2)],
+        );
+        let log = check_log(None, Color::Gote);
+        let none = HashSet::new();
+        assert!(allowed(&view, &log, &none, "4c4d"), "反則の前は 4c4d を残す");
+        assert!(allowed(&view, &log, &none, "3e4f"), "反則の前は 3e4f を残す");
+        // 上の 5四金は香にピンされえない → 4四では王手を解消しない
+        let tried: HashSet<String> = ["5d4d"].iter().map(|s| s.to_string()).collect();
+        assert!(!allowed(&view, &log, &tried, "4c4d"), "4c4d は確定反則");
+        // 下の 5六金は先手の香にピンされうる → 4六は落とさない
+        let tried: HashSet<String> = ["5f4f"].iter().map(|s| s.to_string()).collect();
+        assert!(allowed(&view, &log, &tried, "3e4f"), "3e4f は残す");
+    }
+
+    /// 桂跳びの反則と、同じ筋の上への移動の反則も根拠にする
+    #[test]
+    fn v9_桂跳びと筋の上の移動の反則から移動先を落とす() {
+        // 4九桂は玉の斜め下で先が盤の外 → 4九桂→5七 の反則で 5七は王手を解消しない
+        let view = view_from_sfen("4k4/9/9/9/9/9/9/3GK4/5N3", Color::Sente, &[]);
+        let log = check_log(None, Color::Sente);
+        assert!(allowed(&view, &log, &HashSet::new(), "6h5g"), "反則の前は 6h5g を残す");
+        let tried: HashSet<String> = ["4i5g"].iter().map(|s| s.to_string()).collect();
+        assert!(!allowed(&view, &log, &tried, "6h5g"), "6h5g は確定反則");
+        // 5七金は玉の縦の筋で最初の自駒だが、5八へは同じ筋の上の移動なので筋は開かない
+        let view = view_from_sfen("4k4/9/9/9/9/9/3SG4/9/4K4", Color::Sente, &[]);
+        assert!(allowed(&view, &log, &HashSet::new(), "6g5h"), "反則の前は 6g5h を残す");
+        let tried: HashSet<String> = ["5g5h"].iter().map(|s| s.to_string()).collect();
+        assert!(!allowed(&view, &log, &tried, "6g5h"), "6g5h は確定反則");
+    }
+
     /// 王手中でないときの歩以外の打ちの反則 → 打ち先に相手の駒がいると確定する
     #[test]
     fn 打ちの反則から打ち先の占有を確定させる() {
