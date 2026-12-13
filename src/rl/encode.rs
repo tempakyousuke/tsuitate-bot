@@ -245,18 +245,18 @@ const CHECKER_MASK_V9: u32 = 8;
 /// 相手の持ち駒の合計の下界・上界 2枚）
 pub const NUM_PLANES_V9: usize = E_HAND_TOTAL + 2;
 // エンコーダ v10（2026-12-13）。v9 の後ろに、過去の情報を2組足す（2026-12-12 のユーザーとの議論。計測は
-// `/mnt/project-files/past-attack-probe/REPORT.md` 相当の内容を設計 doc の v10 に写してある）。
+// `bin/king_free_probe` で取り、設計 doc の v10 に写してある）。
 // - 相手玉がいないと最後に確かめてからの鮮度（`king_free`）: 締めた相手玉の候補（規則 1〜9 を名指し）は、相手が指すたびに
 //   「玉が動いたかもしれない」で 1マスずつ広がるので、一度候補の外になったマスもすぐ候補へ戻る。実際には相手の手のほとんどは
 //   玉の手ではないので、最近候補の外だったマスに玉がいる見込みは低い（自己対局 300局の計測で、王手前に新しく確実な利きを
 //   作ったマスが王手になった割合は、9手以内に候補の外だったマス 0.5〜0.8%・一度も外になっていないマス 12.9%）。
-//   値は、自分の手番の頭（自分の着手・反則の直前と、今）ごとに候補の外だったマスを記録し、最後にそうだった時点からの相手の
+//   値は、自分の手番の頭（自分の着手・反則の直前と、今。今の時点は書くときだけ重ねて途中状態には残さない）ごとに候補の外だったマスを記録し、最後にそうだった時点からの相手の
 //   手数で 0.95^手数。一度も外になっていないマスは 0、今候補の外のマスは 1。自駒がいたマスも候補の外なので入る（ユーザー案:
-//   確実な利きだけで数えると歩などは調べられる範囲が半分になる）。着手履歴が欠けたら書かない（全部 0）
+//   確実な利きだけで数えると歩などは調べられる範囲が半分になる）。着手履歴・王手宣言が欠けた、相手の反則が相手の手番の外にあるログでは書かない（全部 0）
 // - 相手の直近の手の種類（`opp_seq`）: 相手の手の合計（v6 の `opp_counts`）は回数だけで並びが無い。直近 `OPP_SEQ_LEN` 手の
 //   相手の手それぞれについて [駒を取った, 王手をかけた, その手番の反則数 ÷ `OPP_SEQ_FOUL_CAP`（1 で止める）] を全面に放送する。
 //   k 番目（0 が直前）の手の特徴が `E_OPP_SEQ + OPP_SEQ_FEATURES * k + OS_*`。手がまだ無い枠は 0（指した手の合計は 139番）。
-//   着手履歴が欠けたら書かない
+//   同じく欠けたログでは書かない
 pub(crate) const E_KING_FREE: usize = NUM_PLANES_V9; // 1: 相手玉がいないと最後に確かめてからの鮮度
 pub(crate) const E_OPP_SEQ: usize = E_KING_FREE + 1; // OPP_SEQ_LEN × OPP_SEQ_FEATURES: 相手の直近の手の種類（全面に放送）
 /// 相手の直近の手として持つ手数
@@ -487,6 +487,22 @@ pub(crate) fn check_notice_matches(log: &ObservationLog, color: Color, you_in_ch
     logged == you_in_check
 }
 
+/// 相手の反則（`OpponentFoul`）が、どれも相手の手番の中（最後の受理手が自分の手、または初期局面で相手が先手）にあるか。
+/// `resume::reconcile` は、閉じた相手の手番の取りこぼした反則を自分の手番の末尾へ足すことがある（前の作り直しに失敗したとき
+/// だけ。どの手番の反則だったかは分からない）。その並びでは、反則を次の相手の手に付ける数え方（v10 の `opp_seq`）がずれる
+pub(crate) fn opp_fouls_in_turn(log: &ObservationLog, color: Color) -> bool {
+    let mut opp_to_move = color != Color::Sente;
+    for event in log.events() {
+        match event {
+            Observation::MyMove { .. } => opp_to_move = true,
+            Observation::OpponentMoved { .. } => opp_to_move = false,
+            Observation::OpponentFoul { .. } if !opp_to_move => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 struct Planes<'a> {
     buf: &'a mut [f32],
     color: Color,
@@ -579,22 +595,27 @@ impl FreeTracker {
         }
     }
 
-    /// `prefix` の時点の候補の外のマスに、今の相手の手数を記録する
-    fn mark(&mut self) {
+    /// `prefix` の時点の、締めた相手玉の候補
+    fn candidates_now(&mut self) -> std::collections::BTreeSet<Coord> {
         self.king.advance(&self.prefix);
         self.pawns.advance(&self.prefix);
-        let cands = self.king.candidates(&self.prefix, &self.pawns.result());
-        for file in 1..=9 {
-            for rank in 1..=9 {
-                let c = Coord { file, rank };
-                if !cands.contains(&c) {
-                    self.last_free[sq_index(c)] = Some(self.opp_moves);
-                }
+        self.king.candidates(&self.prefix, &self.pawns.result())
+    }
+
+    /// `prefix` の時点の候補の外のマスに、今の相手の手数を記録する
+    fn mark(&mut self) {
+        let cands = self.candidates_now();
+        for (i, slot) in self.last_free.iter_mut().enumerate() {
+            let c = Coord { file: (i % 9 + 1) as i8, rank: (i / 9 + 1) as i8 };
+            if !cands.contains(&c) {
+                *slot = Some(self.opp_moves);
             }
         }
     }
 
-    /// `log` の続きを処理し、最後に今の時点も記録する
+    /// `log` の続きを処理する。記録するのは自分の着手・反則の直前（手番の頭）だけで、`log` の末尾の時点は記録しない
+    /// （末尾は呼んだ時点で決まるので、記録すると途中状態が「いつ書いたか」で変わる。今の時点は [`DeducedCache::king_free`]
+    /// が出力のときだけ重ねる）
     fn advance(&mut self, log: &ObservationLog) {
         for e in &log.events()[self.prefix.events().len()..] {
             if matches!(e, Observation::MyMove { .. } | Observation::MyFoul { .. }) {
@@ -605,7 +626,6 @@ impl FreeTracker {
             }
             self.prefix.record(e.clone());
         }
-        self.mark();
     }
 }
 
@@ -669,6 +689,13 @@ impl DeducedCache {
         for (i, t) in free.last_free.iter().enumerate() {
             if let Some(t) = t {
                 out[i] = DECAY.powi((free.opp_moves - t) as i32);
+            }
+        }
+        // 今の時点（途中状態には残さない）
+        let cands = free.candidates_now();
+        for (i, v) in out.iter_mut().enumerate() {
+            if !cands.contains(&Coord { file: (i % 9 + 1) as i8, rank: (i / 9 + 1) as i8 }) {
+                *v = 1.0;
             }
         }
         out
@@ -891,10 +918,15 @@ pub fn encode_into_cached(
                     free_gave += 1;
                     free_got += 1;
                 }
-                let mut seq = [0u32; OPP_SEQ_FEATURES];
-                seq[OS_CAPTURE] = last_opp_capture.is_some() as u32;
-                seq[OS_FOULS] = opp_fouls_pending;
-                opp_seq.push(seq);
+                if v10 {
+                    let mut seq = [0u32; OPP_SEQ_FEATURES];
+                    seq[OS_CAPTURE] = last_opp_capture.is_some() as u32;
+                    seq[OS_FOULS] = opp_fouls_pending;
+                    if opp_seq.len() == OPP_SEQ_LEN {
+                        opp_seq.remove(0);
+                    }
+                    opp_seq.push(seq);
+                }
                 // 相手の手番がここで閉じる
                 let w = opp_fouls_pending as f32 * fresh(*move_number);
                 if gave_check_last {
@@ -1275,8 +1307,15 @@ pub fn encode_into_cached(
         }
         // 相手の直近の手の種類（v10）と、相手玉がいないと最後に確かめてからの鮮度（v10）。どちらも着手履歴が欠けていると
         // 並び・時点がずれるので書かない
-        if v10 && !history_broken && moves_contiguous(log, now) {
-            for (k, seq) in opp_seq.iter().rev().take(OPP_SEQ_LEN).enumerate() {
+        // 王手宣言だけの欠け（`check_notice_matches`）と、再接続で補った相手の反則が相手の手番の外にある並び
+        // （`opp_fouls_in_turn`）も、王手のフラグ・反則数・候補を作る材料がずれるので書かない
+        if v10
+            && !history_broken
+            && moves_contiguous(log, now)
+            && check_notice_matches(log, color, view.you_in_check)
+            && opp_fouls_in_turn(log, color)
+        {
+            for (k, seq) in opp_seq.iter().rev().enumerate() {
                 let base = E_OPP_SEQ + OPP_SEQ_FEATURES * k;
                 p.fill(base + OS_CAPTURE, seq[OS_CAPTURE] as f32);
                 p.fill(base + OS_CHECK, seq[OS_CHECK] as f32);
@@ -1648,6 +1687,8 @@ mod tests {
         let mut elapsed_v8_cached = std::time::Duration::ZERO;
         let mut elapsed_v9_cached = std::time::Duration::ZERO;
         let mut elapsed_v10_cached = std::time::Duration::ZERO;
+        // 使い回さない経路（`encode_planes`。`policy.rs`・`rl_search`・`review` が通る）
+        let (mut elapsed_v9_fresh, mut elapsed_v10_fresh) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         let mut buf = vec![0.0; OBS_LEN];
         let mut buf_v2 = vec![0.0; NUM_PLANES_DEDUCED * 81];
         let mut buf_v5 = vec![0.0; NUM_PLANES_V5 * 81];
@@ -1703,6 +1744,12 @@ mod tests {
                 let t = std::time::Instant::now();
                 encode_into_cached(&view, referee.log(side), referee.foul_tried(side), &mut buf_v10, cache);
                 elapsed_v10_cached += t.elapsed();
+                let t = std::time::Instant::now();
+                std::hint::black_box(encode_planes(NUM_PLANES_V9, &view, referee.log(side), referee.foul_tried(side)));
+                elapsed_v9_fresh += t.elapsed();
+                let t = std::time::Instant::now();
+                std::hint::black_box(encode_planes(NUM_PLANES_V10, &view, referee.log(side), referee.foul_tried(side)));
+                elapsed_v10_fresh += t.elapsed();
                 n += 1;
                 let actions: Vec<usize> = (0..NUM_ACTIONS).filter(|&a| mask[a]).collect();
                 if actions.is_empty() {
@@ -1717,7 +1764,7 @@ mod tests {
         println!(
             "{n} 決定点、v1 のエンコード＋マスク 平均 {:.1}µs/決定点、v2 のエンコード 平均 {:.1}µs/決定点\
              （途中状態を使い回すと {:.1}µs/決定点。v5 は使い回して {:.1}µs/決定点、v6 は {:.1}µs/決定点、v7 は {:.1}µs/決定点、\
-             v8 は {:.1}µs/決定点、v9 は {:.1}µs/決定点、v10 は {:.1}µs/決定点）",
+             v8 は {:.1}µs/決定点、v9 は {:.1}µs/決定点、v10 は {:.1}µs/決定点。使い回さないと v9 {:.1}µs・v10 {:.1}µs）",
             elapsed.as_secs_f64() * 1e6 / n as f64,
             elapsed_v2.as_secs_f64() * 1e6 / n as f64,
             elapsed_v2_cached.as_secs_f64() * 1e6 / n as f64,
@@ -1726,7 +1773,9 @@ mod tests {
             elapsed_v7_cached.as_secs_f64() * 1e6 / n as f64,
             elapsed_v8_cached.as_secs_f64() * 1e6 / n as f64,
             elapsed_v9_cached.as_secs_f64() * 1e6 / n as f64,
-            elapsed_v10_cached.as_secs_f64() * 1e6 / n as f64
+            elapsed_v10_cached.as_secs_f64() * 1e6 / n as f64,
+            elapsed_v9_fresh.as_secs_f64() * 1e6 / n as f64,
+            elapsed_v10_fresh.as_secs_f64() * 1e6 / n as f64
         );
     }
 
@@ -2396,20 +2445,65 @@ mod tests {
         assert!(graded > 0 && king_seen > 0, "v10 の鮮度の検査が空振りしている");
     }
 
-    /// v10 の鮮度は途中状態を使い回しても使い回さなくても同じ
+    /// v10 の鮮度の値を、定義どおりに数え直したもの（手番の頭 = 自分の着手・反則の直前ごとに、その時点のログで規則 1〜9 の
+    /// 候補を作り直す）。最後に候補の外だった時点からの相手の手数で 0.95^手数、一度も外になっていないマスは 0、今の外は 1
+    fn king_free_by_definition(color: Color, log: &ObservationLog) -> [f32; 81] {
+        let outside = |prefix: &ObservationLog| -> Vec<Coord> {
+            let mut kc = KingCandidatesTight::with_rules(color, RULES_V10);
+            kc.advance(prefix);
+            let cands = kc.candidates(prefix, &immobile_opponent_pawns(color, prefix));
+            (0..81)
+                .map(|i| Coord { file: (i % 9 + 1) as i8, rank: (i / 9 + 1) as i8 })
+                .filter(|c| !cands.contains(c))
+                .collect()
+        };
+        let mut last: [Option<u32>; 81] = [None; 81];
+        let (mut prefix, mut opp_moves) = (ObservationLog::default(), 0u32);
+        for e in log.events() {
+            if matches!(e, Observation::MyMove { .. } | Observation::MyFoul { .. }) {
+                for c in outside(&prefix) {
+                    last[sq_index(c)] = Some(opp_moves);
+                }
+            }
+            opp_moves += matches!(e, Observation::OpponentMoved { .. }) as u32;
+            prefix.record(e.clone());
+        }
+        let mut out = last.map(|t| t.map_or(0.0, |t| DECAY.powi((opp_moves - t) as i32)));
+        for c in outside(log) {
+            out[sq_index(c)] = 1.0;
+        }
+        out
+    }
+
+    /// v10 の鮮度は、途中状態を使い回しても使い回さなくても、定義どおりに数え直しても同じ。どちらの席も、手番でないときも
+    /// 毎回キャッシュつきで書く（手番でない席から書いた回の「今」を途中状態に残すと、後で値が変わっていた。PR #213 の
+    /// レビューで見つかった）
     #[test]
     fn v10の鮮度は途中状態を使い回しても同じ() {
         let mut rng = StdRng::seed_from_u64(37);
         let mut cached = vec![0.0; NUM_PLANES_V10 * 81];
-        for game in 0..4 {
+        let (mut graded, mut never) = (0u32, 0u32);
+        for game in 0..6 {
             let mut referee = Referee::new();
             let mut caches: [DeducedCache; 2] = Default::default();
             for _ in 0..80 {
                 let side = referee.to_move();
+                for s in [Color::Sente, Color::Gote] {
+                    let view = referee.view(s, [0, 0], game);
+                    let (log, tried) = (referee.log(s), referee.foul_tried(s));
+                    encode_into_cached(&view, log, tried, &mut cached, &mut caches[(s == Color::Gote) as usize]);
+                    assert_eq!(cached, encode_planes(NUM_PLANES_V10, &view, log, tried), "game {game} {s:?}");
+                    let want = king_free_by_definition(s, log);
+                    for (i, &w) in want.iter().enumerate() {
+                        let c = Coord { file: (i % 9 + 1) as i8, rank: (i / 9 + 1) as i8 };
+                        let got = cached[E_KING_FREE * 81 + square_index(normalize(c, s))];
+                        assert!((got - w).abs() < 1e-6, "game {game} {s:?} {c:?}: {got} != {w}");
+                        graded += (w > 0.0 && w < 1.0) as u32;
+                        never += (w == 0.0) as u32;
+                    }
+                }
                 let view = referee.view(side, [0, 0], game);
                 let (log, tried) = (referee.log(side), referee.foul_tried(side));
-                encode_into_cached(&view, log, tried, &mut cached, &mut caches[(side == Color::Gote) as usize]);
-                assert_eq!(cached, encode_planes(NUM_PLANES_V10, &view, log, tried), "game {game} {side:?}");
                 let mask = legal_mask(&view, log, tried);
                 let actions: Vec<usize> = (0..NUM_ACTIONS).filter(|&a| mask[a]).collect();
                 if actions.is_empty() {
@@ -2420,6 +2514,54 @@ mod tests {
                     break;
                 }
             }
+        }
+        assert!(graded > 0 && never > 0, "鮮度の検査が空振りしている（途中の値 {graded}・0 {never}）");
+    }
+
+    /// 履歴が欠けた・並びが崩れたログでは、v10 の追加の 25枚は全部 0（受理手の欠け・空ログ・王手宣言だけの欠け・
+    /// 自分の手番に置かれた相手の反則）。欠けていないログでは書く
+    #[test]
+    fn v10は欠けたログでは書かない() {
+        let mut referee = Referee::new();
+        // 先手 7六歩・後手 3四歩・先手 3三角（王手）
+        for usi in ["7g7f", "3c3d", "8h3c"] {
+            assert!(matches!(referee.step(usi, 0), StepResult::Accepted));
+        }
+        let side = Color::Gote;
+        let view = referee.view(side, [0, 0], 0);
+        assert!(view.you_in_check);
+        let full = referee.log(side);
+        let extra = |log: &ObservationLog| -> Vec<f32> {
+            encode_planes(NUM_PLANES_V10, &view, log, &HashSet::new())[NUM_PLANES_V9 * 81..].to_vec()
+        };
+        let base = extra(full);
+        assert!(base.iter().any(|&v| v != 0.0), "欠けていないログでは書く");
+        assert_eq!(plane(&encode_planes(NUM_PLANES_V10, &view, full, &HashSet::new()), E_OPP_SEQ + OS_CHECK)[0], 1.0);
+        let cut = |skip: &dyn Fn(&Observation) -> bool| {
+            let mut log = ObservationLog::default();
+            for e in full.events() {
+                if !skip(e) {
+                    log.record(e.clone());
+                }
+            }
+            log
+        };
+        let no_check = cut(&|e| matches!(e, Observation::Check { .. }));
+        let gap = cut(&|e| matches!(e, Observation::OpponentMoved { move_number: 2, .. }));
+        // 再接続で補った相手の反則（自分の手番の末尾）
+        let mut late_foul = ObservationLog::default();
+        for e in full.events() {
+            late_foul.record(e.clone());
+        }
+        late_foul.record(Observation::OpponentFoul { count: 1 });
+        assert!(opp_fouls_in_turn(full, side) && !opp_fouls_in_turn(&late_foul, side));
+        for (name, log) in [
+            ("空ログ", ObservationLog::default()),
+            ("受理手の欠け", gap),
+            ("王手宣言だけの欠け", no_check),
+            ("自分の手番の相手の反則", late_foul),
+        ] {
+            assert!(extra(&log).iter().all(|&v| v == 0.0), "{name}");
         }
     }
 
