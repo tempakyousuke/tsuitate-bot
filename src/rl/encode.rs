@@ -257,6 +257,10 @@ pub const NUM_PLANES_V9: usize = E_HAND_TOTAL + 2;
 //   相手の手それぞれについて [駒を取った, 王手をかけた, その手番の反則数 ÷ `OPP_SEQ_FOUL_CAP`（1 で止める）] を全面に放送する。
 //   k 番目（0 が直前）の手の特徴が `E_OPP_SEQ + OPP_SEQ_FEATURES * k + OS_*`。手がまだ無い枠は 0（指した手の合計は 139番）。
 //   同じく欠けたログでは書かない
+// - 締めた相手玉の候補の規則 1〜9（`king_tight9`）: v9 の 173番（規則 1〜6）に規則 7〜9（玉が動いたなら玉のほかは動いて
+//   いないので空と分かったマスは空のまま・打ち歩詰めのありえない歩打ちの反則も占有の証拠・通り抜けたマスに合駒は入って
+//   いない）を足した版。規則は名指し（`RULES_V10`、`king_free` と同じ）。この組を使うネットは 173番・152番・124番・89番を
+//   読まない
 pub(crate) const E_KING_FREE: usize = NUM_PLANES_V9; // 1: 相手玉がいないと最後に確かめてからの鮮度
 pub(crate) const E_OPP_SEQ: usize = E_KING_FREE + 1; // OPP_SEQ_LEN × OPP_SEQ_FEATURES: 相手の直近の手の種類（全面に放送）
 /// 相手の直近の手として持つ手数
@@ -268,6 +272,7 @@ pub(crate) const OS_CHECK: usize = 1;
 pub(crate) const OS_FOULS: usize = 2;
 /// 相手の手番の反則数の正規化（この回数で 1 に張り付く）
 pub(crate) const OPP_SEQ_FOUL_CAP: u32 = 3;
+pub(crate) const E_KING_TIGHT9: usize = E_OPP_SEQ + OPP_SEQ_LEN * OPP_SEQ_FEATURES; // 1: 相手玉がいうるマス（締めた版の規則 1〜9）
 /// 締めた相手玉の候補の v10 の規則（1〜9 を名指し。`RULES_ALL` は規則を足すたびに増えるので使わない）
 const RULES_V10: u16 = KingCandidatesTight::RULE_CAPTURE as u16
     | KingCandidatesTight::RULE_CHECK as u16
@@ -278,8 +283,9 @@ const RULES_V10: u16 = KingCandidatesTight::RULE_CAPTURE as u16
     | KingCandidatesTight::RULE_EMPTY_RAY
     | KingCandidatesTight::RULE_PAWN_FOUL
     | KingCandidatesTight::RULE_NO_BLOCK;
-/// エンコーダ v10 のプレーン数（v9 + 相手玉がいないと確かめてからの鮮度 1枚 + 相手の直近の手の種類 24枚）
-pub const NUM_PLANES_V10: usize = E_OPP_SEQ + OPP_SEQ_LEN * OPP_SEQ_FEATURES;
+/// エンコーダ v10 のプレーン数（v9 + 相手玉がいないと確かめてからの鮮度 1枚 + 相手の直近の手の種類 24枚 +
+/// 締めた相手玉の候補の規則 1〜9 1枚）
+pub const NUM_PLANES_V10: usize = E_KING_TIGHT9 + 1;
 /// `drop_fouls` を使うネットが読まない v1 のプレーン（歩以外の打ち先 6駒種。[今の手番, 過去の手番]）。
 /// tsuitate-nn の `model.DROPPABLE_PLANES` の `drop_roles` / `past_drop_roles` と同じ
 pub const DROP_ROLE_PLANES: [[usize; 6]; 2] = {
@@ -293,7 +299,7 @@ pub const DROP_ROLE_PLANES: [[usize; 6]; 2] = {
     out
 };
 /// v3 以降で足したプレーンの組（名前, 先頭のプレーン, 枚数）。tsuitate-nn の `model.EXTRA_PLANES` と同じ
-pub const EXTRA_PLANE_GROUPS: [(&str, usize, usize); 25] = [
+pub const EXTRA_PLANE_GROUPS: [(&str, usize, usize); 26] = [
     ("opp_hand", E_HAND, 7),
     ("opp_fouls", E_FOUL, 3),
     ("king_fouls", E_KING_FOUL, 1),
@@ -319,6 +325,7 @@ pub const EXTRA_PLANE_GROUPS: [(&str, usize, usize); 25] = [
     ("hand_total", E_HAND_TOTAL, 2),
     ("king_free", E_KING_FREE, 1),
     ("opp_seq", E_OPP_SEQ, OPP_SEQ_LEN * OPP_SEQ_FEATURES),
+    ("king_tight9", E_KING_TIGHT9, 1),
 ];
 
 /// プレーン数 → 観測の長さ。対応するエンコーダが無いプレーン数は None
@@ -546,6 +553,8 @@ pub struct DeducedCache {
     tight4: Option<KingCandidatesTight>,
     /// 同じく規則 1〜6（v9 の観測を書くときだけ作る）
     tight6: Option<KingCandidatesTight>,
+    /// 同じく規則 1〜9（v10 の観測を書くときだけ作る）
+    tight9: Option<KingCandidatesTight>,
     /// 相手玉がいないと最後に確かめた時点（v10 の観測を書くときだけ作る）
     free: Option<FreeTracker>,
 }
@@ -641,6 +650,7 @@ impl DeducedCache {
             self.tight = None;
             self.tight4 = None;
             self.tight6 = None;
+            self.tight9 = None;
             self.free = None;
         }
         let (_, king, pawns) = self.state.as_mut().expect("作った");
@@ -675,6 +685,14 @@ impl DeducedCache {
     pub(crate) fn tight6_candidates(&mut self, color: Color, log: &ObservationLog) -> std::collections::BTreeSet<Coord> {
         let locked = self.advance(color, log).1.result();
         let tight = self.tight6.get_or_insert_with(|| KingCandidatesTight::with_rules(color, RULES_V9));
+        tight.advance(log);
+        tight.candidates(log, &locked)
+    }
+
+    /// `tight_candidates` の規則 1〜9（v10 の `E_KING_TIGHT9`）。規則は名指し（`RULES_V10`）
+    pub(crate) fn tight9_candidates(&mut self, color: Color, log: &ObservationLog) -> std::collections::BTreeSet<Coord> {
+        let locked = self.advance(color, log).1.result();
+        let tight = self.tight9.get_or_insert_with(|| KingCandidatesTight::with_rules(color, RULES_V10));
         tight.advance(log);
         tight.candidates(log, &locked)
     }
@@ -731,7 +749,7 @@ const LINE_DIRS: [(i8, i8); 8] = [(0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1
 /// `NUM_PLANES_V8 * 81` は v8（v7 の後ろに歩以外の打ちの反則・締めた相手玉の候補の規則 4 込み・初期配置の桂の居場所・
 /// 相手の盤上の駒数の下界と上界）、`NUM_PLANES_V9 * 81` は v9（v8 の後ろに版 8 の推論の王手駒の候補・逃げた王手駒の候補・
 /// 締めた相手玉の候補の規則 1〜6・相手の持ち駒の合計の下界と上界）、`NUM_PLANES_V10 * 81` は v10（v9 の後ろに相手玉が
-/// いないと最後に確かめてからの鮮度・相手の直近の手の種類）
+/// いないと最後に確かめてからの鮮度・相手の直近の手の種類・締めた相手玉の候補の規則 1〜9）
 pub fn encode_into(
     view: &PlayerView,
     log: &ObservationLog,
@@ -1161,7 +1179,9 @@ pub fn encode_into_cached(
         // （再起動後の復帰対局・途中の取りこぼし）からは真の玉を落としうる。自駒の配置が追えていても、相手の
         // 駒を取らない手の欠けは分からないので、受理手の手数が欠けずに今の手数まで並んでいることも確かめる。
         // どちらかが崩れていたら上界（自駒のいないマス全部）を書く
-        let tight_planes: &[usize] = if v9 {
+        let tight_planes: &[usize] = if v10 {
+            &[E_KING_TIGHT, E_KING_TIGHT4, E_KING_TIGHT6, E_KING_TIGHT9]
+        } else if v9 {
             &[E_KING_TIGHT, E_KING_TIGHT4, E_KING_TIGHT6]
         } else if v8 {
             &[E_KING_TIGHT, E_KING_TIGHT4]
@@ -1180,6 +1200,11 @@ pub fn encode_into_cached(
             if v9 {
                 for c in cache.tight6_candidates(color, log) {
                     p.set(E_KING_TIGHT6, c, 1.0);
+                }
+            }
+            if v10 {
+                for c in cache.tight9_candidates(color, log) {
+                    p.set(E_KING_TIGHT9, c, 1.0);
                 }
             }
         } else {
@@ -2367,12 +2392,13 @@ mod tests {
 
     /// v10: 前半は v9 と同じ。相手玉がいないと確かめてからの鮮度は、値 1 のマスが今の規則 1〜9 の候補のちょうど外で、
     /// 真の相手玉のマスは 1 未満。候補の中にも 0 と 1 の間の値が入ること（空振りを防ぐ）。相手の直近の手の種類は、
-    /// 審判の盤から数えた [駒を取った, 王手をかけた, その手番の反則数] と一致する
+    /// 審判の盤から数えた [駒を取った, 王手をかけた, その手番の反則数] と一致する。締めた相手玉の候補の規則 1〜9 は
+    /// 規則 1〜9 の候補そのもので、規則 1〜6（173番）の中に収まり、真の相手玉を落とさない。173番より締まる観測があること
     #[test]
     fn v10の足したプレーンは真の盤面と矛盾しない() {
         let mut rng = StdRng::seed_from_u64(31);
         let (mut v9, mut v10) = (vec![0.0; NUM_PLANES_V9 * 81], vec![0.0; NUM_PLANES_V10 * 81]);
-        let (mut graded, mut king_seen) = (0u32, 0u32);
+        let (mut graded, mut king_seen, mut narrower9) = (0u32, 0u32, 0u32);
         for game in 0..30 {
             let mut referee = Referee::new();
             let mut caches: [[DeducedCache; 2]; 2] = Default::default();
@@ -2398,11 +2424,19 @@ mod tests {
                             let v = v10[E_KING_FREE * 81 + square_index(normalize(c, s))];
                             assert_eq!(v == 1.0, !cands.contains(&c), "game {game} {s:?} {c:?}: 値 {v}");
                             graded += (v > 0.0 && v < 1.0) as u32;
+                            // 締めた相手玉の候補の規則 1〜9
+                            let sq = square_index(normalize(c, s));
+                            let (t9, t6) = (v10[E_KING_TIGHT9 * 81 + sq], v10[E_KING_TIGHT6 * 81 + sq]);
+                            assert_eq!(t9 == 1.0, cands.contains(&c), "game {game} {s:?} {c:?}: 規則 1〜9 の候補と違う");
+                            assert!(t9 <= t6, "game {game} {s:?} {c:?}: 規則 1〜9 の候補が規則 1〜6 の外");
+                            narrower9 += (t6 > t9) as u32;
                         }
                     }
                     let opp_king = referee.position().king_square(s.other()).unwrap();
                     let v = v10[E_KING_FREE * 81 + square_index(normalize(opp_king, s))];
                     assert!(v < 1.0, "game {game} {s:?}: 真の相手玉のマスが今の候補の外");
+                    assert_eq!(v10[E_KING_TIGHT9 * 81 + square_index(normalize(opp_king, s))], 1.0,
+                               "game {game} {s:?}: 規則 1〜9 の候補に真の相手玉が無い");
                     king_seen += (v > 0.0) as u32;
                     // 相手の直近の手の種類
                     let theirs = &seq[(s.other() == Color::Gote) as usize];
@@ -2441,8 +2475,10 @@ mod tests {
                 seq[(side == Color::Gote) as usize].push([captured as u32, check as u32, std::mem::take(&mut fouls_now)]);
             }
         }
-        println!("候補の中で 0 と 1 の間の値が入ったマス {graded}・真の相手玉のマスが 0 でない観測 {king_seen}");
+        println!("候補の中で 0 と 1 の間の値が入ったマス {graded}・真の相手玉のマスが 0 でない観測 {king_seen}・\
+                  規則 1〜6 より締まったマス {narrower9}");
         assert!(graded > 0 && king_seen > 0, "v10 の鮮度の検査が空振りしている");
+        assert!(narrower9 > 0, "v10 の規則 1〜9 の候補の検査が空振りしている");
     }
 
     /// v10 の鮮度の値を、定義どおりに数え直したもの（手番の頭 = 自分の着手・反則の直前ごとに、その時点のログで規則 1〜9 の
@@ -2518,8 +2554,8 @@ mod tests {
         assert!(graded > 0 && never > 0, "鮮度の検査が空振りしている（途中の値 {graded}・0 {never}）");
     }
 
-    /// 履歴が欠けた・並びが崩れたログでは、v10 の追加の 25枚は全部 0（受理手の欠け・空ログ・王手宣言だけの欠け・
-    /// 自分の手番に置かれた相手の反則）。欠けていないログでは書く
+    /// 履歴が欠けた・並びが崩れたログでは、v10 の `king_free` と `opp_seq` の 25枚は全部 0（受理手の欠け・空ログ・王手宣言だけの欠け・
+    /// 自分の手番に置かれた相手の反則）。欠けていないログでは書く。`king_tight9` は他の玉候補と同じく上界へ戻す（`履歴が欠けると締めた相手玉の候補は上界へ戻る`）
     #[test]
     fn v10は欠けたログでは書かない() {
         let mut referee = Referee::new();
@@ -2532,7 +2568,7 @@ mod tests {
         assert!(view.you_in_check);
         let full = referee.log(side);
         let extra = |log: &ObservationLog| -> Vec<f32> {
-            encode_planes(NUM_PLANES_V10, &view, log, &HashSet::new())[NUM_PLANES_V9 * 81..].to_vec()
+            encode_planes(NUM_PLANES_V10, &view, log, &HashSet::new())[NUM_PLANES_V9 * 81..E_KING_TIGHT9 * 81].to_vec()
         };
         let base = extra(full);
         assert!(base.iter().any(|&v| v != 0.0), "欠けていないログでは書く");
@@ -2614,6 +2650,8 @@ mod tests {
             assert_eq!(plane(&v8, E_KING_TIGHT4), &upper[..], "{name}: 規則 4 込みの候補も上界へ戻る");
             let v9 = encode_planes(NUM_PLANES_V9, &view, &log, &HashSet::new());
             assert_eq!(plane(&v9, E_KING_TIGHT6), &upper[..], "{name}: 規則 1〜6 の候補も上界へ戻る");
+            let v10 = encode_planes(NUM_PLANES_V10, &view, &log, &HashSet::new());
+            assert_eq!(plane(&v10, E_KING_TIGHT9), &upper[..], "{name}: 規則 1〜9 の候補も上界へ戻る");
             // 初期配置の桂の居場所も上界（枠の中の自駒のいないマス・枠の外かもしれない）へ戻る
             for j in 0..2 {
                 let want: Vec<f32> = (0..81)
