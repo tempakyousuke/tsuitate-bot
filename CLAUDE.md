@@ -842,6 +842,10 @@
   大きく触ったとき）。
   登録は `frozen/mod.rs`（`pub mod` と `SOURCES`）・`strategy::make`/`make_seeded`・
   arena.yml の baselines 既定値（2か所）。
+  **本番の形勢判断（`review_server`）に使う版は、凍結の PR で `src/review.rs` にも登録する**
+  （`frozen_review_net!` の1行・`load_net` の match の1行・`DEFAULT_NET` の書き換え。2026-12-20〜。
+  それまでは凍結のあとに別の PR を出していた）。形勢判断に使わない版（枝・物差しだけの版）は登録しなくてよい。
+  本番への反映は pull → `review_server` をビルド → アプリの再起動。
   **ガントレットの既定は rl_v15 以降＋歩哨の `estimator_v14`**（2026-09-30 ユーザー判断）。
   v14 を残すのは非推移性の検出のため: 15,000更新は rl_v15 に 71% と大きく伸びたのに
   v9〜v14 へのペア差は −1.0pt±4.7 で横ばいだった（自己対局の系列は自分の過去版に
