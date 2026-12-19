@@ -143,6 +143,7 @@ fn layout() -> Vec<Spec> {
     add(e::E_KING_TIGHT, G_FACT, "相手玉がいうるマス（締めた版）".into(), Unit::Board);
     add(e::E_KING_TIGHT4, G_FACT, "相手玉がいうるマス（締めた版・規則4込み）".into(), Unit::Board);
     add(e::E_KING_TIGHT6, G_FACT, "相手玉がいうるマス（締めた版・規則1〜6）".into(), Unit::Board);
+    add(e::E_KING_TIGHT9, G_FACT, "相手玉がいうるマス（締めた版・規則1〜9）".into(), Unit::Board);
     add(e::E_KING_FREE, G_FACT, "相手玉がいないと最後に確かめてからの鮮度（規則1〜9の候補の外だった時点から）".into(), Unit::Board);
     add(e::E_HOME_KNIGHT, G_FACT, "相手の2一の桂がいうる枠の中のマス".into(), Unit::Board);
     add(e::E_HOME_KNIGHT + 1, G_FACT, "相手の8一の桂がいうる枠の中のマス".into(), Unit::Board);
@@ -311,7 +312,7 @@ mod tests {
                 "ray_hits" => "v7",
                 "drop_fouls" | "king_tight4" | "home_knights" | "opp_board" => "v8",
                 "checkers8" | "checker_memo8" | "king_tight6" | "hand_total" => "v9",
-                "king_free" | "opp_seq" => "v10",
+                "king_free" | "opp_seq" | "king_tight9" => "v10",
                 _ => "v6",
             };
             for i in start..start + n {
