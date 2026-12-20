@@ -1,20 +1,30 @@
-"""ビューワーの gameRecords.json から、相手側（Kakurenbot でない側）の序盤を取り出す。
+"""ビューワーの対局の記録から、相手側（自分の bot でない側）の序盤を取り出す。
+
+入力は2種類（混ぜてよい。拡張子で見分ける）:
+- `*.json`  = Bot 一覧の棋譜ダウンロード（`gameRecords.json`）
+- `*.jsonl` = webhook 版 bot のログの終局通知の行（`{"game_end": {...}, "ts": ...}`。本番サーバーの
+  `webhook-logs/` と `webhook-ninja-logs/` から `grep -h '"game_end"'` で集めたもの。2026-12-01 21:14 以降の対局にある）
+
+自分の bot どうしの対局と、ついたてランダム（`random_opening=true`。序盤をサーバーが指すので相手の予定ではない）は使わない。
+同じ対局（`gameId`）が2つの bot のログにあれば1回だけ数える。
 
 序盤 = その側の受理された手を、最初の駒取り（どちらの側でも）・その側の最初の反則・
 相手の初期配置のマスへ入る手の手前まで（最大 MAX_LEN 手）。ここまでは相手の情報が
 何も入っていないので、指し手はその人の予定そのもの = 定跡のラインと同じもの。
 後手の手は点対称に写して先手視点の USI にする（rl_openings.json と同じ向き）。
 
-使い方: python3 -I extract_openings.py <gameRecords.json> <rl_openings.json> <出力.json>
+使い方: python3 -I extract_openings.py <記録.json|記録.jsonl>... <定跡.json> <出力.json>
+（定跡 = いまの定跡ファイル。各対局がどのラインに重なるかを出すためだけに読む）
 """
 import collections
+import datetime
 import json
 import re
 import sys
 import urllib.parse
 
 MAX_LEN = 24
-ME = ":Kakurenbot"
+ME = {":Kakurenbot", ":Ninja"}
 PROMOTED = {"TO": "FU", "NY": "KY", "NK": "KE", "NG": "GI", "UM": "KA", "RY": "HI"}
 
 
@@ -141,29 +151,57 @@ def kind_of(name):
     return "bot" if name.startswith(":") else "named"
 
 
+def load_games(path, skipped, seen_ids):
+    """記録のファイルを gameRecords.json の1件と同じ形（createdAt, param, result, winner, playerNames）の並びにする"""
+    if not path.endswith(".jsonl"):
+        return [g for g in json.load(open(path, encoding="utf-8")) if g.get("type") == "ついたて" or skipped.update(["type"])]
+    out = []
+    for row in open(path, encoding="utf-8"):
+        row = row.strip()
+        if not row:
+            continue
+        rec = json.loads(row)
+        g = rec["game_end"]
+        if g["gameId"] in seen_ids:
+            skipped["duplicate"] += 1
+            continue
+        seen_ids.add(g["gameId"])
+        q = urllib.parse.parse_qs(g["param"].lstrip("&"), keep_blank_values=True)
+        if q.get("visibility_rule") != ["tsuitate"]:
+            skipped["type"] += 1
+            continue
+        day = datetime.datetime.fromtimestamp(rec["ts"], datetime.timezone(datetime.timedelta(hours=9))).strftime("%Y-%m-%d")
+        out.append({"createdAt": day, "param": g["param"], "result": g.get("result"), "winner": g.get("winner"),
+                    "playerNames": {"b": [q["black_player"][0]], "w": [q["white_player"][0]]}})
+    return out
+
+
 def main():
-    games = json.load(open(sys.argv[1], encoding="utf-8"))
-    book = json.load(open(sys.argv[2], encoding="utf-8"))["lines"]
+    *record_paths, book_path, out_path = sys.argv[1:]
+    skipped = collections.Counter()
+    seen_ids = set()
+    games = [g for p in record_paths for g in load_games(p, skipped, seen_ids)]
+    book = json.load(open(book_path, encoding="utf-8"))["lines"]
     book_forms = []
     for i, bl in enumerate(book):
         cut = cut_book(bl["moves"])
         book_forms.append((i, bl, cut, formations(cut)))
 
     rows = []
-    skipped = collections.Counter()
     for g in games:
-        if g.get("type") != "ついたて":
-            skipped["type"] += 1
-            continue
         names = g["playerNames"]
-        if names["b"] == [ME] and names["w"] != [ME]:
+        b_me, w_me = names["b"][0] in ME, names["w"][0] in ME
+        if b_me and not w_me:
             side, opp = "-", names["w"][0]
-        elif names["w"] == [ME] and names["b"] != [ME]:
+        elif w_me and not b_me:
             side, opp = "+", names["b"][0]
         else:
             skipped["sides"] += 1
             continue
         q = urllib.parse.parse_qs(g["param"].lstrip("&"), keep_blank_values=True)
+        if q.get("random_opening") == ["true"]:
+            skipped["random_opening"] += 1
+            continue
         tokens = parse_tokens(q["moves"][0])
         line, why = opening_of(tokens, side)
         forms = formations(line)
@@ -186,7 +224,7 @@ def main():
             "opp_won": won, "result": g.get("result"),
         })
 
-    json.dump(rows, open(sys.argv[3], "w", encoding="utf-8"), ensure_ascii=False)
+    json.dump(rows, open(out_path, "w", encoding="utf-8"), ensure_ascii=False)
     print("games used:", len(rows), "skipped:", dict(skipped))
     print("cut reasons:", dict(collections.Counter(r["why"] for r in rows)))
     lens = sorted(len(r["line"]) for r in rows)
