@@ -922,6 +922,26 @@ mod tests {
         assert_eq!(&b[..a.len()], &a[..], "第2版の先頭が第1版と違う");
     }
 
+    /// 第3版（`rl_openings_v3.json`、2026-12-20）は第2版の全ラインに、終局通知で貯まった対局から取り出した
+    /// ラインを足したもの。先頭は第2版と同じ並び。`rl_openings_v3_filtered.json` はそこから、指し切った時点の
+    /// 予想勝率（`bin/line_value`）が低いラインを弾いたもの（第1版の部分からも弾くので、添字は先頭から詰まる）
+    #[test]
+    fn 学習用の定跡ファイルの第3版は全ラインが通り先頭が第2版と同じ() {
+        let v3 = include_str!("../../rl_openings_v3.json");
+        check_training_book("rl_openings_v3.json", v3);
+        let lines = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap()["lines"].as_array().unwrap().clone();
+        let (a, b) = (lines(include_str!("../../rl_openings_v2.json")), lines(v3));
+        assert!(b.len() > a.len());
+        assert_eq!(&b[..a.len()], &a[..], "第3版の先頭が第2版と違う");
+
+        let filtered = include_str!("../../rl_openings_v3_filtered.json");
+        check_training_book("rl_openings_v3_filtered.json", filtered);
+        let f = lines(filtered);
+        let mut rest = b.iter();
+        assert!(f.len() < b.len(), "精査版が第3版より短くない");
+        assert!(f.iter().all(|l| rest.any(|x| x == l)), "精査版は第3版からラインを除いただけのはず（並びは同じ）");
+    }
+
     fn check_training_book(name: &str, json: &str) {
         let lines = book_lines(name, json);
         assert!(!lines.is_empty());
