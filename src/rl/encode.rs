@@ -7,9 +7,9 @@
 //! 出力は `[NUM_PLANES, 9, 9]` を平らにした f32 列（プレーン優先、マス番号は
 //! `action::square_index`）。盤は手番側を先手向きに正規化する。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::board::{Coord, on_board, orient, parse_usi_square, rays, steps};
+use crate::board::{Coord, Promotion, on_board, orient, parse_usi_square, promotion_choice, rays, steps};
 use crate::deduce::{ImmobilePawns, KingCandidates};
 use crate::deduce_king::KingCandidatesTight;
 use crate::model::GameModel;
@@ -17,7 +17,7 @@ use crate::observation::{Observation, ObservationLog};
 use crate::protocol::{Color, PlayerView, Role};
 use crate::rl::action::{checker_squares_at, checker_squares_versioned, deduced_facts, deduced_facts_version, normalize, square_index};
 use crate::selfplay::{MAX_FOULS, MAX_PLIES};
-use crate::shogi::{HAND_ROLES, Piece, Position, ShogiMove, hand_index, parse_usi, unpromote_role};
+use crate::shogi::{HAND_ROLES, Piece, Position, ShogiMove, hand_index, parse_usi, promote_role, unpromote_role};
 
 /// 自駒の駒種（`Role` の宣言順）
 pub(crate) const ROLES: [Role; 14] = [
@@ -286,6 +286,30 @@ const RULES_V10: u16 = KingCandidatesTight::RULE_CAPTURE as u16
 /// エンコーダ v10 のプレーン数（v9 + 相手玉がいないと確かめてからの鮮度 1枚 + 相手の直近の手の種類 24枚 +
 /// 締めた相手玉の候補の規則 1〜9 1枚）
 pub const NUM_PLANES_V10: usize = E_KING_TIGHT9 + 1;
+// エンコーダ v11（2026-12-21）。v10 の後ろに、過去の手番の盤上の駒の移動の反則を「どの手か」が分かる形で2組足す
+// （ユーザーとの議論。発端は実戦で、王手中に 2五→5五 の飛車の反則 → 5五玉で角を取る → 2手後にまた 2五→5五 で反則した局）。
+// - 過去の移動の反則（`move_fouls`）: v1 の過去の反則（`P_PAST_FOUL`）は移動元・移動先・成りの移動先を別々の面に max で
+//   重ねるので、反則が多い局ではどの移動元とどの移動先が同じ反則かが入力から分からない。行動は移動元のマスに付くので、
+//   移動元のマスに向きごとに書く。組は [王手中でない手番の反則, 王手中の手番の反則] の2つ（王手中の反則は「王手を解消しない」が
+//   原因でありうるので意味が違う）。1組 = 向き8つの鮮度（0.95^手数）・向き8つの距離（÷8）・桂の2方向の鮮度。向きは行動と同じ
+//   正規化後の並び（`RAY_DIRS`・桂は左前・右前）。同じ移動元・組・向きで複数の距離を反則していたら最も近い距離を残す
+//   （同じ距離なら新しいほうの鮮度）。成り・不成は区別しない（合法かは占有だけで決まる）。反則した駒が移動元から動いた・
+//   取られたら消す（別の駒の話になる）。今の手番の反則は v1 の `P_FOUL` とマスクの領分なので載せない
+// - 持ち越した遮り（`carried_block`）: 2マス以上の飛び駒の移動 F→T の反則で、原因が「間に相手の駒がいる」に絞れたものの
+//   間のマスに 1/マス数 × 鮮度を書く（D_BLOCK の手番をまたぐ版）。絞れる条件は、F の駒がピンされえない（マスク v2 の
+//   `blocked_beyond` と同じ）うえで、王手中でない手番の反則か、王手中の反則で、同じ手番の受理手が T の駒を取り、その駒が
+//   反則の時点の自玉に確かに利いていた（T が玉の隣か桂の跳び先で、取った駒種が成っていてもいなくても玉へ利く）もの。
+//   後者は両王手だった場合を除けない（王手駒を取っても両王手なら反則）ので確定ではなく「ほぼ確実」。自駒がその間のマスに
+//   止まった・通り抜けたら消す
+// どちらも着手履歴・王手宣言が欠けたログでは書かない（v10 と同じ条件）
+pub(crate) const E_MOVE_FOUL: usize = NUM_PLANES_V10; // 2 × MOVE_FOUL_GROUP: 過去の移動の反則（王手中でない・王手中）
+pub(crate) const MF_FRESH: usize = 0; // 8: 向きごとの鮮度
+pub(crate) const MF_DIST: usize = 8; // 8: 向きごとの距離 ÷ 8
+pub(crate) const MF_KNIGHT: usize = 16; // 2: 桂の2方向の鮮度
+pub(crate) const MOVE_FOUL_GROUP: usize = 18;
+pub(crate) const E_CARRIED_BLOCK: usize = E_MOVE_FOUL + 2 * MOVE_FOUL_GROUP; // 1: 持ち越した遮り（1/マス数 × 鮮度）
+/// エンコーダ v11 のプレーン数（v10 + 過去の移動の反則 36枚 + 持ち越した遮り 1枚）
+pub const NUM_PLANES_V11: usize = E_CARRIED_BLOCK + 1;
 /// `drop_fouls` を使うネットが読まない v1 のプレーン（歩以外の打ち先 6駒種。[今の手番, 過去の手番]）。
 /// tsuitate-nn の `model.DROPPABLE_PLANES` の `drop_roles` / `past_drop_roles` と同じ
 pub const DROP_ROLE_PLANES: [[usize; 6]; 2] = {
@@ -299,7 +323,7 @@ pub const DROP_ROLE_PLANES: [[usize; 6]; 2] = {
     out
 };
 /// v3 以降で足したプレーンの組（名前, 先頭のプレーン, 枚数）。tsuitate-nn の `model.EXTRA_PLANES` と同じ
-pub const EXTRA_PLANE_GROUPS: [(&str, usize, usize); 26] = [
+pub const EXTRA_PLANE_GROUPS: [(&str, usize, usize); 28] = [
     ("opp_hand", E_HAND, 7),
     ("opp_fouls", E_FOUL, 3),
     ("king_fouls", E_KING_FOUL, 1),
@@ -326,6 +350,8 @@ pub const EXTRA_PLANE_GROUPS: [(&str, usize, usize); 26] = [
     ("king_free", E_KING_FREE, 1),
     ("opp_seq", E_OPP_SEQ, OPP_SEQ_LEN * OPP_SEQ_FEATURES),
     ("king_tight9", E_KING_TIGHT9, 1),
+    ("move_fouls", E_MOVE_FOUL, 2 * MOVE_FOUL_GROUP),
+    ("carried_block", E_CARRIED_BLOCK, 1),
 ];
 
 /// プレーン数 → 観測の長さ。対応するエンコーダが無いプレーン数は None
@@ -341,6 +367,7 @@ pub fn obs_len(planes: usize) -> Option<usize> {
         NUM_PLANES_V8,
         NUM_PLANES_V9,
         NUM_PLANES_V10,
+        NUM_PLANES_V11,
     ]
     .contains(&planes)
         .then_some(planes * 81)
@@ -749,7 +776,8 @@ const LINE_DIRS: [(i8, i8); 8] = [(0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1
 /// `NUM_PLANES_V8 * 81` は v8（v7 の後ろに歩以外の打ちの反則・締めた相手玉の候補の規則 4 込み・初期配置の桂の居場所・
 /// 相手の盤上の駒数の下界と上界）、`NUM_PLANES_V9 * 81` は v9（v8 の後ろに版 8 の推論の王手駒の候補・逃げた王手駒の候補・
 /// 締めた相手玉の候補の規則 1〜6・相手の持ち駒の合計の下界と上界）、`NUM_PLANES_V10 * 81` は v10（v9 の後ろに相手玉が
-/// いないと最後に確かめてからの鮮度・相手の直近の手の種類・締めた相手玉の候補の規則 1〜9）
+/// いないと最後に確かめてからの鮮度・相手の直近の手の種類・締めた相手玉の候補の規則 1〜9）、`NUM_PLANES_V11 * 81` は
+/// v11（v10 の後ろに過去の移動の反則を移動元・向きごとに・持ち越した遮り）
 pub fn encode_into(
     view: &PlayerView,
     log: &ObservationLog,
@@ -780,7 +808,8 @@ pub fn encode_into_cached(
     let v7 = out.len() >= NUM_PLANES_V7 * 81;
     let v8 = out.len() >= NUM_PLANES_V8 * 81;
     let v9 = out.len() >= NUM_PLANES_V9 * 81;
-    let v10 = out.len() == NUM_PLANES_V10 * 81;
+    let v10 = out.len() >= NUM_PLANES_V10 * 81;
+    let v11 = out.len() == NUM_PLANES_V11 * 81;
     out.fill(0.0);
     let occupied = if out.len() > OBS_LEN {
         encode_deduced(view, log, foul_tried, out, cache)
@@ -847,6 +876,8 @@ pub fn encode_into_cached(
     // 相手に位置が伝わっている自駒（v6）: [駒を取った, 王手をかけた手で動かした] ごとの（マス, その手の手数）。
     // その駒が動いたら・取られたら外す
     let mut exposed: [Vec<(Coord, u32)>; 2] = Default::default();
+    // 過去の移動の反則と持ち越した遮り（v11）
+    let mut foul_memo = FoulMemo::default();
     for event in log.events() {
         let lost_before = model.lost_pieces().len();
         match event {
@@ -1019,6 +1050,9 @@ pub fn encode_into_cached(
             }
             // 相手のまだ閉じていない手番の反則（手番側の観測を書くときは無い）は数えない
             Observation::OpponentFoul { .. } => opp_fouls_pending += 1,
+        }
+        if v11 {
+            foul_memo.observe(event, &model, color, now);
         }
         model.apply(event);
         // 取られた自駒の駒種は、取られる前の自駒の配置（model）から決まる。model が追えていれば、いま
@@ -1354,6 +1388,32 @@ pub fn encode_into_cached(
                 }
             }
         }
+        // 過去の移動の反則と持ち越した遮り（v11）。v10 と同じく、着手履歴・王手宣言が欠けていると駒の追跡と
+        // 王手中かの区別がずれるので書かない
+        if v11
+            && !history_broken
+            && moves_contiguous(log, now)
+            && check_notice_matches(log, color, view.you_in_check)
+        {
+            for (&(f, group, kind), &(dist, mn)) in &foul_memo.move_fouls {
+                if !own.contains(&f) {
+                    continue;
+                }
+                let base = E_MOVE_FOUL + group * MOVE_FOUL_GROUP;
+                if kind < 8 {
+                    p.set(base + MF_FRESH + kind, f, fresh(mn));
+                    p.set(base + MF_DIST + kind, f, dist as f32 / 8.0);
+                } else {
+                    p.set(base + MF_KNIGHT + kind - 8, f, fresh(mn));
+                }
+            }
+            for (seg, mn) in &foul_memo.carried {
+                let v = fresh(*mn) / seg.len() as f32;
+                for &c in seg {
+                    p.max(E_CARRIED_BLOCK, c, v);
+                }
+            }
+        }
         // 相手に位置が伝わっている自駒。着手履歴が欠けていると、動いた・取られたを追えないので書かない
         if !history_broken {
             for (k, marks) in exposed.iter().enumerate() {
@@ -1400,6 +1460,143 @@ pub fn encode_into_cached(
     for (s, v) in scalars {
         p.fill(P_SCALAR + s, v);
     }
+}
+
+/// v11 の途中状態: 過去の手番の盤上の駒の移動の反則と、原因が間の駒に絞れた飛び駒の反則（持ち越した遮り）。
+/// ログを先頭から1件ずつ `observe` に通す（`model` はその観測を適用する前の自駒）
+#[derive(Default)]
+pub(crate) struct FoulMemo {
+    /// (移動元, 組, 種類) → (距離, 反則した手数)。組は 0 = 王手中でない・1 = 王手中、種類は向き 0..8（`RAY_DIRS`）・桂 8..10
+    pub(crate) move_fouls: HashMap<(Coord, usize, usize), (i8, u32)>,
+    /// 持ち越した遮り: (間のマス, 反則した手数)
+    pub(crate) carried: Vec<(Vec<Coord>, u32)>,
+    /// この手番の王手中の飛び駒の反則のうち、移動先の駒が王手駒と分かれば遮りに絞れるもの:
+    /// (移動先, 間のマス, 反則の時点の自玉, 手数)
+    check_fouls: Vec<(Coord, Vec<Coord>, Coord, u32)>,
+    in_check: bool,
+}
+
+impl FoulMemo {
+    pub(crate) fn observe(&mut self, event: &Observation, model: &GameModel, color: Color, now: u32) {
+        match event {
+            Observation::MyMove { usi, captured, .. } => {
+                if let Some((from, to)) = move_squares(usi) {
+                    // 王手中に飛び駒で T へ行こうとして反則し、同じ手番の受理手で T の駒を取った。その駒が反則の
+                    // 時点の自玉に確かに利いていたなら王手駒で、反則の原因は間の駒（か両王手）
+                    let opponent = color.other();
+                    for (t, seg, k, mn) in self.check_fouls.drain(..) {
+                        if captured.is_some_and(|r| t == to && surely_attacks(r, opponent, t, k)) {
+                            self.carried.push((seg, mn));
+                        }
+                    }
+                    // 反則した駒が動いた。自駒が止まった・通り抜けたマスに、そのとき相手の駒はいなかった
+                    self.move_fouls.retain(|&(f, _, _), _| Some(f) != from);
+                    self.carried
+                        .retain(|(seg, _)| !seg.iter().any(|&c| c == to || from.is_some_and(|f| on_path(f, to, c))));
+                }
+                self.check_fouls.clear();
+                self.in_check = false;
+            }
+            Observation::OpponentMoved { captured_my_piece_at, .. } => {
+                if let Some(c) = captured_my_piece_at.as_deref().and_then(parse_usi_square) {
+                    self.move_fouls.retain(|&(f, _, _), _| f != c);
+                }
+            }
+            Observation::Check { in_check } => {
+                if *in_check == color {
+                    self.in_check = true;
+                }
+            }
+            // 今の手番の反則は v1 の `P_FOUL` とマスクの領分
+            Observation::MyFoul { move_number, usi } if *move_number != now => {
+                self.record(model, color, usi, *move_number);
+            }
+            _ => {}
+        }
+    }
+
+    /// 過去の手番の盤上の駒の移動の反則 `usi` を、移動元・組・向きごとの表と、原因が間の駒に絞れる飛び駒の反則
+    /// （王手中でなければ `carried` へ、王手中なら同じ手番の受理手を待つ `check_fouls` へ）に積む
+    fn record(&mut self, model: &GameModel, color: Color, usi: &str, move_number: u32) {
+        let in_check = self.in_check;
+        let Some(ShogiMove::Board { from, to, promote }) = parse_usi(usi) else { return };
+        let (nf, nt) = (normalize(from, color), normalize(to, color));
+        let (df, dr) = (nt.file - nf.file, nt.rank - nf.rank);
+        let kind_dist = if let Some(j) = [(1, -2), (-1, -2)].iter().position(|&d| d == (df, dr)) {
+            Some((8 + j, 1))
+        } else if (df != 0 || dr != 0) && (df == 0 || dr == 0 || df.abs() == dr.abs()) {
+            Some((ray_dir_index((df.signum(), dr.signum())), df.abs().max(dr.abs())))
+        } else {
+            None
+        };
+        let group = in_check as usize;
+        if let Some((kind, dist)) = kind_dist {
+            let e = self.move_fouls.entry((from, group, kind)).or_insert((dist, move_number));
+            if dist < e.0 || (dist == e.0 && move_number > e.1) {
+                *e = (dist, move_number);
+            }
+        }
+
+        // 原因が間の駒に絞れるか: 自駒視点の候補手（その向きに利く飛び駒・間と移動先に自駒がいない・成りの指定が正しい）で、
+        // 2マス以上の直線の移動で、移動元の駒がピンされえない（マスク v2 の `blocked_beyond` と同じ条件）
+        let pieces: HashMap<Coord, Role> = model
+            .my_pieces()
+            .iter()
+            .filter_map(|v| Some((parse_usi_square(&v.square)?, v.role)))
+            .collect();
+        let Some(&role) = pieces.get(&from) else { return };
+        let Some(king) = pieces.iter().find(|(_, r)| **r == Role::King).map(|(c, _)| *c) else { return };
+        let (af, ar) = (to.file - from.file, to.rank - from.rank);
+        let dist = af.abs().max(ar.abs());
+        if dist < 2 || !(af == 0 || ar == 0 || af.abs() == ar.abs()) {
+            return;
+        }
+        let unit = (af.signum(), ar.signum());
+        if !rays(role).iter().any(|&d| orient(d, color) == unit) {
+            return;
+        }
+        let seg: Vec<Coord> = (1..dist)
+            .map(|k| Coord { file: from.file + unit.0 * k, rank: from.rank + unit.1 * k })
+            .collect();
+        if pieces.contains_key(&to) || seg.iter().any(|c| pieces.contains_key(c)) {
+            return;
+        }
+        let promotion_ok = match promotion_choice(role, from, to, color) {
+            Promotion::None => !promote,
+            Promotion::Forced => promote,
+            Promotion::Optional => true,
+        };
+        if !promotion_ok {
+            return;
+        }
+        // from が玉の筋で最初の自駒で、その筋が移動の向きと平行でなければピンされうる
+        let pinnable = LINE_DIRS.iter().any(|&d| {
+            let mut c = Coord { file: king.file + d.0, rank: king.rank + d.1 };
+            while on_board(c) && !pieces.contains_key(&c) {
+                c = Coord { file: c.file + d.0, rank: c.rank + d.1 };
+            }
+            c == from && d != unit && d != (-unit.0, -unit.1)
+        });
+        if pinnable {
+            return;
+        }
+        if in_check {
+            self.check_fouls.push((to, seg, king, move_number));
+        } else {
+            self.carried.push((seg, move_number));
+        }
+    }
+}
+
+/// `color` の駒が `from` から `to` へ確かに利くか（取って分かった駒種 `role` は成りを戻したものなので、成っていても
+/// いなくても利く場合だけ）。隣のマスと桂の跳び先だけを見る（2マス以上の飛び駒の利きは間の駒が分からない）
+fn surely_attacks(role: Role, color: Color, from: Coord, to: Coord) -> bool {
+    let d = (to.file - from.file, to.rank - from.rank);
+    let attacks = |r: Role| {
+        steps(r).iter().any(|&s| orient(s, color) == d)
+            || (d.0.abs() <= 1 && d.1.abs() <= 1 && rays(r).iter().any(|&s| orient(s, color) == d))
+    };
+    attacks(role) && promote_role(role).is_none_or(attacks)
 }
 
 /// 先手向きの方向（`board::rays` の向き = 正規化後の方向）→ v7 のプレーンの番号（`action` の行動の方向と同じ並び）
@@ -1712,6 +1909,7 @@ mod tests {
         let mut elapsed_v8_cached = std::time::Duration::ZERO;
         let mut elapsed_v9_cached = std::time::Duration::ZERO;
         let mut elapsed_v10_cached = std::time::Duration::ZERO;
+        let mut elapsed_v11_cached = std::time::Duration::ZERO;
         // 使い回さない経路（`encode_planes`。`policy.rs`・`rl_search`・`review` が通る）
         let (mut elapsed_v9_fresh, mut elapsed_v10_fresh) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         let mut buf = vec![0.0; OBS_LEN];
@@ -1722,6 +1920,7 @@ mod tests {
         let mut buf_v8 = vec![0.0; NUM_PLANES_V8 * 81];
         let mut buf_v9 = vec![0.0; NUM_PLANES_V9 * 81];
         let mut buf_v10 = vec![0.0; NUM_PLANES_V10 * 81];
+        let mut buf_v11 = vec![0.0; NUM_PLANES_V11 * 81];
         for game in 0..20 {
             let mut referee = Referee::new();
             let mut caches = [DeducedCache::default(), DeducedCache::default()];
@@ -1731,6 +1930,7 @@ mod tests {
             let mut caches_v8 = [DeducedCache::default(), DeducedCache::default()];
             let mut caches_v9 = [DeducedCache::default(), DeducedCache::default()];
             let mut caches_v10 = [DeducedCache::default(), DeducedCache::default()];
+            let mut caches_v11 = [DeducedCache::default(), DeducedCache::default()];
             loop {
                 let side = referee.to_move();
                 let view = referee.view(side, [0, 0], game);
@@ -1769,6 +1969,10 @@ mod tests {
                 let t = std::time::Instant::now();
                 encode_into_cached(&view, referee.log(side), referee.foul_tried(side), &mut buf_v10, cache);
                 elapsed_v10_cached += t.elapsed();
+                let cache = &mut caches_v11[(side == Color::Gote) as usize];
+                let t = std::time::Instant::now();
+                encode_into_cached(&view, referee.log(side), referee.foul_tried(side), &mut buf_v11, cache);
+                elapsed_v11_cached += t.elapsed();
                 let t = std::time::Instant::now();
                 std::hint::black_box(encode_planes(NUM_PLANES_V9, &view, referee.log(side), referee.foul_tried(side)));
                 elapsed_v9_fresh += t.elapsed();
@@ -1789,7 +1993,7 @@ mod tests {
         println!(
             "{n} 決定点、v1 のエンコード＋マスク 平均 {:.1}µs/決定点、v2 のエンコード 平均 {:.1}µs/決定点\
              （途中状態を使い回すと {:.1}µs/決定点。v5 は使い回して {:.1}µs/決定点、v6 は {:.1}µs/決定点、v7 は {:.1}µs/決定点、\
-             v8 は {:.1}µs/決定点、v9 は {:.1}µs/決定点、v10 は {:.1}µs/決定点。使い回さないと v9 {:.1}µs・v10 {:.1}µs）",
+             v8 は {:.1}µs/決定点、v9 は {:.1}µs/決定点、v10 は {:.1}µs/決定点、v11 は {:.1}µs/決定点。使い回さないと v9 {:.1}µs・v10 {:.1}µs）",
             elapsed.as_secs_f64() * 1e6 / n as f64,
             elapsed_v2.as_secs_f64() * 1e6 / n as f64,
             elapsed_v2_cached.as_secs_f64() * 1e6 / n as f64,
@@ -1799,6 +2003,7 @@ mod tests {
             elapsed_v8_cached.as_secs_f64() * 1e6 / n as f64,
             elapsed_v9_cached.as_secs_f64() * 1e6 / n as f64,
             elapsed_v10_cached.as_secs_f64() * 1e6 / n as f64,
+            elapsed_v11_cached.as_secs_f64() * 1e6 / n as f64,
             elapsed_v9_fresh.as_secs_f64() * 1e6 / n as f64,
             elapsed_v10_fresh.as_secs_f64() * 1e6 / n as f64
         );
@@ -2479,6 +2684,199 @@ mod tests {
                   規則 1〜6 より締まったマス {narrower9}");
         assert!(graded > 0 && king_seen > 0, "v10 の鮮度の検査が空振りしている");
         assert!(narrower9 > 0, "v10 の規則 1〜9 の候補の検査が空振りしている");
+    }
+
+    /// v11: 前半は v10 と同じ。過去の移動の反則は、審判の側で数えた「反則した駒がまだ移動元にいる過去の手番の盤上の反則」と
+    /// 一致する（移動元・王手中かの組・向き・最も近い距離・その鮮度）。持ち越した遮りは、原因を間の駒に絞った反則の時点の
+    /// 真の盤で間のマスに相手の駒がいた（王手中の反則は両王手だった場合を除く）
+    /// debug では約2分かかるので外し、CI の release のステップ（test.yml）で回す
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn v11の足したプレーンは真の盤面と矛盾しない() {
+        let mut rng = StdRng::seed_from_u64(41);
+        let (mut v10, mut v11) = (vec![0.0; NUM_PLANES_V10 * 81], vec![0.0; NUM_PLANES_V11 * 81]);
+        let (mut entries, mut check_entries, mut free_clauses, mut check_clauses, mut double_checks) = (0, 0, 0, 0, 0);
+        for game in 0..8 {
+            let mut referee = Referee::new();
+            // 側ごとの過去の盤上の反則: (移動元, 移動先, 王手中だったか, 手数)。駒が動いた・取られたら消す
+            let mut fouls: [Vec<(Coord, Coord, bool, u32)>; 2] = Default::default();
+            // 反則の時点の真実: (側, 手数, 間のマス) → (間に相手の駒がいたか, 王手中か, 両王手か)
+            let mut truth: HashMap<(Color, u32, Vec<Coord>), (bool, bool, bool)> = HashMap::new();
+            loop {
+                let side = referee.to_move();
+                for s in [Color::Sente, Color::Gote] {
+                    let view = referee.view(s, [0, 0], game);
+                    let (log, tried) = (referee.log(s), referee.foul_tried(s));
+                    encode_into(&view, log, tried, &mut v11);
+                    let now = view.move_number;
+                    // 前半の照合は重い（v10 をもう一度書く）ので間引く
+                    if now % 8 == 0 {
+                        encode_into(&view, log, tried, &mut v10);
+                        assert_eq!(&v11[..NUM_PLANES_V10 * 81], &v10[..], "v11 の前半は v10 と同じ");
+                    }
+                    // 過去の移動の反則（審判の側の記録から作り直す）
+                    let mut want: HashMap<(Coord, usize, usize), (i8, u32)> = HashMap::new();
+                    for &(f, t, chk, mn) in &fouls[(s == Color::Gote) as usize] {
+                        if mn == now {
+                            continue;
+                        }
+                        let (nf, nt) = (normalize(f, s), normalize(t, s));
+                        let (df, dr) = (nt.file - nf.file, nt.rank - nf.rank);
+                        let (kind, dist) = match (df, dr) {
+                            (1, -2) => (8, 1),
+                            (-1, -2) => (9, 1),
+                            _ => (ray_dir_index((df.signum(), dr.signum())), df.abs().max(dr.abs())),
+                        };
+                        let e = want.entry((f, chk as usize, kind)).or_insert((dist, mn));
+                        if dist < e.0 || (dist == e.0 && mn > e.1) {
+                            *e = (dist, mn);
+                        }
+                    }
+                    entries += want.len();
+                    check_entries += want.keys().filter(|k| k.1 == 1).count();
+                    let fresh = |mn: u32| DECAY.powi((now - mn) as i32);
+                    for g in 0..2 {
+                        for kind in 0..10 {
+                            let (fp, dp) = if kind < 8 {
+                                (E_MOVE_FOUL + g * MOVE_FOUL_GROUP + MF_FRESH + kind, Some(E_MOVE_FOUL + g * MOVE_FOUL_GROUP + MF_DIST + kind))
+                            } else {
+                                (E_MOVE_FOUL + g * MOVE_FOUL_GROUP + MF_KNIGHT + kind - 8, None)
+                            };
+                            for i in 0..81 {
+                                let c = normalize(index_square(i), s);
+                                let w = want.get(&(c, g, kind));
+                                assert_eq!(plane(&v11, fp)[i], w.map_or(0.0, |&(_, mn)| fresh(mn)), "game {game} {s:?} {c:?} 組{g} 種類{kind}: 鮮度");
+                                if let Some(dp) = dp {
+                                    assert_eq!(plane(&v11, dp)[i], w.map_or(0.0, |&(d, _)| d as f32 / 8.0), "game {game} {s:?} {c:?} 組{g} 種類{kind}: 距離");
+                                }
+                            }
+                        }
+                    }
+                    // 持ち越した遮り: 途中状態を同じ規約で作り直し、絞った反則ごとに真実と照合する
+                    let mut memo = FoulMemo::default();
+                    let mut model = GameModel::new(s);
+                    for e in log.events() {
+                        memo.observe(e, &model, s, now);
+                        model.apply(e);
+                    }
+                    let mut want_block = [0.0f32; 81];
+                    for (seg, mn) in &memo.carried {
+                        let &(blocked, chk, double) = truth.get(&(s, *mn, seg.clone())).expect("反則の記録");
+                        if chk {
+                            check_clauses += 1;
+                            double_checks += (!blocked) as u32;
+                            assert!(blocked || double, "game {game} {s:?} {mn}手目 {seg:?}: 王手中の反則の間に相手の駒が無く、両王手でもない");
+                        } else {
+                            free_clauses += 1;
+                            assert!(blocked, "game {game} {s:?} {mn}手目 {seg:?}: 間に相手の駒が無い");
+                        }
+                        for &c in seg {
+                            let i = square_index(normalize(c, s));
+                            want_block[i] = want_block[i].max(fresh(*mn) / seg.len() as f32);
+                        }
+                    }
+                    assert_eq!(plane(&v11, E_CARRIED_BLOCK), &want_block[..], "game {game} {s:?}: 持ち越した遮りのプレーン");
+                }
+                // 半分は真実を見て王手（なければ駒取り）を選ぶ（王手中の反則と王手駒の取りを増やす）。残りはマスク内から一様に
+                let view = referee.view(side, [0, 0], game);
+                let pos = referee.position().clone();
+                let legal = pos.legal_moves();
+                let forcing: Vec<&ShogiMove> = legal
+                    .iter()
+                    .filter(|mv| {
+                        let mut p = pos.clone();
+                        let captured = p.play_unchecked(mv).is_some();
+                        captured || p.in_check(side.other())
+                    })
+                    .collect();
+                let usi = if !forcing.is_empty() && rng.random_bool(0.5) {
+                    forcing[rng.random_range(0..forcing.len())].to_usi()
+                } else {
+                    let mask = legal_mask(&view, referee.log(side), referee.foul_tried(side));
+                    let actions: Vec<usize> = (0..NUM_ACTIONS).filter(|&a| mask[a]).collect();
+                    if actions.is_empty() {
+                        break;
+                    }
+                    decode_usi(actions[rng.random_range(0..actions.len())], side).unwrap()
+                };
+                let mn = view.move_number;
+                let me = (side == Color::Gote) as usize;
+                let result = referee.step(&usi, 0);
+                match result {
+                    StepResult::Ended { .. } => break,
+                    StepResult::Foul => {
+                        if let Some(ShogiMove::Board { from, to, .. }) = parse_usi(&usi) {
+                            let king = pos.king_square(side).unwrap();
+                            let checkers = pos.pieces().filter(|&(c, pc)| pc.color != side && pos.attacks(c, king)).count();
+                            fouls[me].push((from, to, checkers > 0, mn));
+                            let (df, dr) = (to.file - from.file, to.rank - from.rank);
+                            if (df == 0 || dr == 0 || df.abs() == dr.abs()) && df.abs().max(dr.abs()) >= 2 {
+                                let unit = (df.signum(), dr.signum());
+                                let seg: Vec<Coord> = (1..df.abs().max(dr.abs()))
+                                    .map(|k| Coord { file: from.file + unit.0 * k, rank: from.rank + unit.1 * k })
+                                    .collect();
+                                let blocked = seg.iter().any(|&c| pos.piece_at(c).is_some_and(|pc| pc.color != side));
+                                truth.insert((side, mn, seg), (blocked, checkers > 0, checkers > 1));
+                            }
+                        }
+                    }
+                    StepResult::Accepted => {
+                        if let Some((from, to)) = move_squares(&usi) {
+                            fouls[me].retain(|&(f, ..)| Some(f) != from);
+                            // 相手の駒を取ったなら、そこで反則した相手の駒は取られた
+                            if pos.piece_at(to).is_some_and(|pc| pc.color != side) {
+                                fouls[1 - me].retain(|&(f, ..)| f != to);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("過去の移動の反則 {entries}（うち王手中 {check_entries}）・持ち越した遮り: 王手中でない {free_clauses}・\
+                  王手中 {check_clauses}（うち両王手 {double_checks}）");
+        assert!(entries > 0 && check_entries > 0, "過去の移動の反則の検査が空振りしている");
+        // 王手中の反則から絞る形（移動先の王手駒を同じ手番で取る）はランダムな対局ではほとんど出ないので、
+        // `v11は王手中の反則を王手駒を取ってから絞る` で検査する
+        assert!(free_clauses > 0, "持ち越した遮りの検査が空振りしている");
+    }
+
+    /// v11 の持ち越した遮り: 王手中の飛び駒の反則は、同じ手番の受理手が移動先の駒を取り、その駒が自玉に確かに利いて
+    /// いたときだけ遮りに絞る（実戦の ▲2五→5五 の反則 → 5五玉で角を取った局と同じ形を、先手の 2八→5八 と 5九玉で組む）
+    #[test]
+    fn v11は王手中の反則を王手駒を取ってから絞る() {
+        use Observation::*;
+        let s = Color::Sente;
+        let run = |captured: Option<Role>, take: &str| -> FoulMemo {
+            let events = vec![
+                MyMove { move_number: 2, usi: "7g7f".into(), captured: None },
+                OpponentMoved { move_number: 3, captured_my_piece_at: None },
+                Check { in_check: s },
+                // 王手中に 2八→5八（間は 3八・4八）が反則
+                MyFoul { move_number: 3, usi: "2h5h".into() },
+                MyMove { move_number: 4, usi: take.into(), captured },
+                OpponentMoved { move_number: 5, captured_my_piece_at: None },
+            ];
+            let mut memo = FoulMemo::default();
+            let mut model = GameModel::new(s);
+            for e in &events {
+                memo.observe(e, &model, s, 5);
+                model.apply(e);
+            }
+            memo
+        };
+        let c = |f, r| Coord { file: f, rank: r };
+        // 5九玉で 5八の歩を取った: 歩（と金でも）は5九に利くので王手駒。遮りは 3八・4八
+        let memo = run(Some(Role::Pawn), "5i5h");
+        assert_eq!(memo.carried, vec![(vec![c(3, 8), c(4, 8)], 3)]);
+        // 過去の移動の反則は王手中の組の「左」（先手から見て筋が増える向き）に距離3
+        assert_eq!(memo.move_fouls.get(&(c(2, 8), 1, ray_dir_index((1, 0)))), Some(&(3, 3)));
+        // 取ったのが桂（成桂なら利くが桂は隣に利かない）なら絞らない
+        assert!(run(Some(Role::Knight), "5i5h").carried.is_empty());
+        // 移動先と違うマスで取った・取らなかったなら絞らない
+        assert!(run(Some(Role::Pawn), "5i4h").carried.is_empty());
+        assert!(run(None, "5i5h").carried.is_empty());
+        // 飛車が動いたら過去の移動の反則は消える
+        assert!(run(None, "2h1h").move_fouls.is_empty());
     }
 
     /// v10 の鮮度の値を、定義どおりに数え直したもの（手番の頭 = 自分の着手・反則の直前ごとに、その時点のログで規則 1〜9 の

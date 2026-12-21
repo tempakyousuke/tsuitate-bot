@@ -103,3 +103,8 @@ jobs:
       # （2026-12-12。release では2本で約9秒）。上のステップのビルドを使い回す
       - name: Review analysis (release)
         run: cargo test --release --locked --lib review::tests
+
+      # エンコーダ v11 の追加プレーンを審判の真実と照合するテスト（debug では約2分、release では約10秒。
+      # `#[cfg_attr(debug_assertions, ignore)]`）。上のステップのビルドを使い回す
+      - name: Encoder v11 truth check (release)
+        run: cargo test --release --locked --lib v11の足したプレーンは真の盤面と矛盾しない
