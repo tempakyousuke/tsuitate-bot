@@ -300,7 +300,8 @@ pub const NUM_PLANES_V10: usize = E_KING_TIGHT9 + 1;
 //   `blocked_beyond` と同じ）うえで、王手中でない手番の反則か、王手中の反則で、同じ手番の受理手が T の駒を取り、その駒が
 //   反則の時点の自玉に確かに利いていた（T が玉の隣か桂の跳び先で、取った駒種が成っていてもいなくても玉へ利く）もの。
 //   後者は両王手だった場合を除けない（王手駒を取っても両王手なら反則）ので確定ではなく「ほぼ確実」。自駒がその間のマスに
-//   止まった・通り抜けたら消す
+//   止まった・通り抜けたら消す。ただし反則と同じ手番の受理手なら、相手はまだ指していないので遮りは残りのマスにいる:
+//   空と分かったマスだけを除き、残りのマス数で 1/マス数 を付け直す（間のマスで駒を取った・残りが無くなったなら消す）
 // どちらも着手履歴・王手宣言が欠けたログでは書かない（v10 と同じ条件）
 pub(crate) const E_MOVE_FOUL: usize = NUM_PLANES_V10; // 2 × MOVE_FOUL_GROUP: 過去の移動の反則（王手中でない・王手中）
 pub(crate) const MF_FRESH: usize = 0; // 8: 向きごとの鮮度
@@ -1479,7 +1480,7 @@ pub(crate) struct FoulMemo {
 impl FoulMemo {
     pub(crate) fn observe(&mut self, event: &Observation, model: &GameModel, color: Color, now: u32) {
         match event {
-            Observation::MyMove { usi, captured, .. } => {
+            Observation::MyMove { usi, captured, move_number } => {
                 if let Some((from, to)) = move_squares(usi) {
                     // 王手中に飛び駒で T へ行こうとして反則し、同じ手番の受理手で T の駒を取った。その駒が反則の
                     // 時点の自玉に確かに利いていたなら王手駒で、反則の原因は間の駒（か両王手）
@@ -1489,10 +1490,22 @@ impl FoulMemo {
                             self.carried.push((seg, mn));
                         }
                     }
-                    // 反則した駒が動いた。自駒が止まった・通り抜けたマスに、そのとき相手の駒はいなかった
+                    // 反則した駒が動いた
                     self.move_fouls.retain(|&(f, _, _), _| Some(f) != from);
-                    self.carried
-                        .retain(|(seg, _)| !seg.iter().any(|&c| c == to || from.is_some_and(|f| on_path(f, to, c))));
+                    // 自駒が通り抜けたマス・駒を取らずに止まったマスに、そのとき相手の駒はいなかった。同じ手番の反則なら
+                    // 相手はまだ指していないので、遮りは残りのマスにいる（そのマスだけ除く）。前の手番の反則なら遮りが
+                    // 動いたのかもしれず、間のマスで駒を取ったなら取った駒が遮りだったかもしれないので、丸ごと消す
+                    self.carried.retain_mut(|(seg, mn)| {
+                        let emptied = |c: Coord| c == to || from.is_some_and(|f| on_path(f, to, c));
+                        if !seg.iter().any(|&c| emptied(c)) {
+                            return true;
+                        }
+                        if *mn + 1 != *move_number || (captured.is_some() && seg.contains(&to)) {
+                            return false;
+                        }
+                        seg.retain(|&c| !emptied(c));
+                        !seg.is_empty()
+                    });
                 }
                 self.check_fouls.clear();
                 self.in_check = false;
@@ -2700,8 +2713,8 @@ mod tests {
             let mut referee = Referee::new();
             // 側ごとの過去の盤上の反則: (移動元, 移動先, 王手中だったか, 手数)。駒が動いた・取られたら消す
             let mut fouls: [Vec<(Coord, Coord, bool, u32)>; 2] = Default::default();
-            // 反則の時点の真実: (側, 手数, 間のマス) → (間に相手の駒がいたか, 王手中か, 両王手か)
-            let mut truth: HashMap<(Color, u32, Vec<Coord>), (bool, bool, bool)> = HashMap::new();
+            // 反則の時点の真実: (側, 手数) → (相手の駒がいたマス, 王手中か, 両王手か)
+            let mut truth: HashMap<(Color, u32), (HashSet<Coord>, bool, bool)> = HashMap::new();
             loop {
                 let side = referee.to_move();
                 for s in [Color::Sente, Color::Gote] {
@@ -2761,7 +2774,9 @@ mod tests {
                     }
                     let mut want_block = [0.0f32; 81];
                     for (seg, mn) in &memo.carried {
-                        let &(blocked, chk, double) = truth.get(&(s, *mn, seg.clone())).expect("反則の記録");
+                        let &(ref occupied, chk, double) = truth.get(&(s, *mn)).expect("反則の記録");
+                        // 同じ手番の受理手で狭めた後のマスにも、反則の時点で相手の駒がいる
+                        let blocked = seg.iter().any(|c| occupied.contains(c));
                         if chk {
                             check_clauses += 1;
                             double_checks += (!blocked) as u32;
@@ -2809,15 +2824,8 @@ mod tests {
                             let king = pos.king_square(side).unwrap();
                             let checkers = pos.pieces().filter(|&(c, pc)| pc.color != side && pos.attacks(c, king)).count();
                             fouls[me].push((from, to, checkers > 0, mn));
-                            let (df, dr) = (to.file - from.file, to.rank - from.rank);
-                            if (df == 0 || dr == 0 || df.abs() == dr.abs()) && df.abs().max(dr.abs()) >= 2 {
-                                let unit = (df.signum(), dr.signum());
-                                let seg: Vec<Coord> = (1..df.abs().max(dr.abs()))
-                                    .map(|k| Coord { file: from.file + unit.0 * k, rank: from.rank + unit.1 * k })
-                                    .collect();
-                                let blocked = seg.iter().any(|&c| pos.piece_at(c).is_some_and(|pc| pc.color != side));
-                                truth.insert((side, mn, seg), (blocked, checkers > 0, checkers > 1));
-                            }
+                            let occupied = pos.pieces().filter(|(_, pc)| pc.color != side).map(|(c, _)| c).collect();
+                            truth.insert((side, mn), (occupied, checkers > 0, checkers > 1));
                         }
                     }
                     StepResult::Accepted => {
@@ -2877,6 +2885,80 @@ mod tests {
         assert!(run(None, "5i5h").carried.is_empty());
         // 飛車が動いたら過去の移動の反則は消える
         assert!(run(None, "2h1h").move_fouls.is_empty());
+    }
+
+    /// v11 の持ち越した遮り: 自駒が間のマスを空と確かめたとき、反則と同じ手番の受理手ならそのマスだけを除いて残し、
+    /// 後の手番の受理手・間のマスでの駒取り・残りのマスが無くなったときは消す
+    #[test]
+    fn v11の遮りは同じ手番の受理手で狭まる() {
+        use Observation::*;
+        let s = Color::Sente;
+        let c = |f, r| Coord { file: f, rank: r };
+        let run = |foul: &str, moves: &[(&str, Option<Role>)]| -> Vec<(Vec<Coord>, u32)> {
+            let mut events = vec![
+                MyMove { move_number: 2, usi: "7g7f".into(), captured: None },
+                OpponentMoved { move_number: 3, captured_my_piece_at: None },
+                MyFoul { move_number: 3, usi: foul.into() },
+            ];
+            let mut now = 3;
+            for &(usi, captured) in moves {
+                events.push(MyMove { move_number: now + 1, usi: usi.into(), captured });
+                events.push(OpponentMoved { move_number: now + 2, captured_my_piece_at: None });
+                now += 2;
+            }
+            let mut memo = FoulMemo::default();
+            let mut model = GameModel::new(s);
+            for e in &events {
+                memo.observe(e, &model, s, now);
+                model.apply(e);
+            }
+            memo.carried
+        };
+        // 8八角→2二 の反則。間は 7七・6六・5五・4四・3三
+        let full = vec![c(7, 7), c(6, 6), c(5, 5), c(4, 4), c(3, 3)];
+        assert_eq!(run("8h2b", &[("2g2f", None)]), vec![(full, 3)]);
+        // 同じ手番に 6六 まで動けた: 7七・6六 は空なので、遮りは残りの3マス
+        assert_eq!(run("8h2b", &[("8h6f", None)]), vec![(vec![c(5, 5), c(4, 4), c(3, 3)], 3)]);
+        // 間のマスで駒を取った: 取った駒が遮りだったかもしれない
+        assert!(run("8h2b", &[("8h5e", Some(Role::Pawn))]).is_empty());
+        // 残りのマスが無い（遮りでは説明できない）
+        assert!(run("8h6f", &[("8h7g", None)]).is_empty());
+        // 後の手番で通り抜けた: 遮りはその前に動いたのかもしれない
+        assert!(run("8h2b", &[("2g2f", None), ("8h6f", None)]).is_empty());
+    }
+
+    /// 履歴が欠けたログ（空ログ・相手の手の欠け・王手宣言だけの欠け）では、v11 の 37枚は全部 0。欠けていないログでは書く
+    #[test]
+    fn v11は欠けたログでは書かない() {
+        let mut referee = Referee::new();
+        let side = Color::Sente;
+        // 先手 7六歩・後手 3四歩・先手 8八角→1一 の反則（2二の角が遮る）→ 2六歩・後手 7七角成（王手）
+        for (usi, foul) in [("7g7f", false), ("3c3d", false), ("8h1a", true), ("2g2f", false), ("2b7g+", false)] {
+            let result = referee.step(usi, 0);
+            assert!(if foul { matches!(result, StepResult::Foul) } else { matches!(result, StepResult::Accepted) }, "{usi}");
+        }
+        let view = referee.view(side, [0, 0], 0);
+        assert!(view.you_in_check);
+        let full = referee.log(side);
+        let obs = |log: &ObservationLog| encode_planes(NUM_PLANES_V11, &view, log, &HashSet::new());
+        let base = obs(full);
+        assert!(base[E_MOVE_FOUL * 81..E_CARRIED_BLOCK * 81].iter().any(|&v| v != 0.0), "過去の移動の反則");
+        assert!(plane(&base, E_CARRIED_BLOCK).iter().any(|&v| v != 0.0), "持ち越した遮り");
+        let cut = |skip: &dyn Fn(&Observation) -> bool| {
+            let mut log = ObservationLog::default();
+            for e in full.events().iter().filter(|e| !skip(e)) {
+                log.record(e.clone());
+            }
+            log
+        };
+        for (name, log) in [
+            ("空ログ", ObservationLog::default()),
+            ("相手の手の欠け", cut(&|e| matches!(e, Observation::OpponentMoved { move_number: 3, .. }))),
+            ("王手宣言だけの欠け", cut(&|e| matches!(e, Observation::Check { .. }))),
+        ] {
+            assert!(log.events().len() < full.events().len(), "{name}: 欠けさせたはず");
+            assert!(obs(&log)[NUM_PLANES_V10 * 81..].iter().all(|&v| v == 0.0), "{name}");
+        }
     }
 
     /// v10 の鮮度の値を、定義どおりに数え直したもの（手番の頭 = 自分の着手・反則の直前ごとに、その時点のログで規則 1〜9 の
