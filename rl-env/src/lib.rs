@@ -19,7 +19,7 @@ use tsuitate_bot::protocol::Color;
 use tsuitate_bot::rl::action::NUM_ACTIONS;
 use tsuitate_bot::rl::encode::{
     DROP_ROLE_PLANES, EXTRA_PLANE_GROUPS, NUM_PLANES, NUM_PLANES_DEDUCED, NUM_PLANES_V3, NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6,
-    NUM_PLANES_V7, NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10, OBS_LEN, obs_len,
+    NUM_PLANES_V7, NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10, NUM_PLANES_V11, OBS_LEN, obs_len,
 };
 use tsuitate_bot::rl::env::{EnvGame, ForcedStats, GUARD_RADII, KING_ESCAPE_NAMES, OppNoise, Outcome, SpeedSum, StyleStats};
 use tsuitate_bot::rl::forced::{ForcedBook, ForcedSides};
@@ -323,7 +323,8 @@ impl VecEnv {
                  {NUM_PLANES_V7}（v7 = v6 ＋飛び駒の線の先の確定駒）・\
                  {NUM_PLANES_V8}（v8 = v7 ＋歩以外の打ちの反則を駒種でまとめたもの・締めた相手玉の候補の規則4込み・初期配置の桂の居場所・相手の盤上の駒数の下界と上界）・\
                  {NUM_PLANES_V9}（v9 = v8 ＋マスク版8の推論の王手駒の候補と逃げた王手駒の候補・締めた相手玉の候補の規則1〜6・相手の持ち駒の合計の下界と上界）・\
-                 {NUM_PLANES_V10}（v10 = v9 ＋相手玉がいないと最後に確かめてからの鮮度・相手の直近の手の種類・締めた相手玉の候補の規則1〜9）\
+                 {NUM_PLANES_V10}（v10 = v9 ＋相手玉がいないと最後に確かめてからの鮮度・相手の直近の手の種類・締めた相手玉の候補の規則1〜9）・\
+                 {NUM_PLANES_V11}（v11 = v10 ＋過去の移動の反則を移動元・向きごとに・持ち越した遮り）\
                  のどれか（{planes}）"
             )));
         }
@@ -1068,6 +1069,7 @@ fn tsuitate_rl(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NUM_PLANES_V8", NUM_PLANES_V8)?;
     m.add("NUM_PLANES_V9", NUM_PLANES_V9)?;
     m.add("NUM_PLANES_V10", NUM_PLANES_V10)?;
+    m.add("NUM_PLANES_V11", NUM_PLANES_V11)?;
     // v3 以降で足したプレーンの組 {名前: (先頭, 枚数)}。tsuitate-nn の model.EXTRA_PLANES との照合用
     let groups = PyDict::new(m.py());
     for (name, start, len) in EXTRA_PLANE_GROUPS {

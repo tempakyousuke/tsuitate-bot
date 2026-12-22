@@ -61,7 +61,7 @@ impl PolicyNet {
         .map_err(|e| e.to_string())?;
         if obs_len(header.planes).is_none() {
             return Err(format!(
-                "入力プレーン数 {} に対応するエンコーダが無い（v1 = {NUM_PLANES}、v2 = {}、v3 = {}、v4 = {}、v5 = {}、v6 = {}、v7 = {}、v8 = {}、v9 = {}、v10 = {}）",
+                "入力プレーン数 {} に対応するエンコーダが無い（v1 = {NUM_PLANES}、v2 = {}、v3 = {}、v4 = {}、v5 = {}、v6 = {}、v7 = {}、v8 = {}、v9 = {}、v10 = {}、v11 = {}）",
                 header.planes,
                 crate::rl::encode::NUM_PLANES_DEDUCED,
                 crate::rl::encode::NUM_PLANES_V3,
@@ -71,7 +71,8 @@ impl PolicyNet {
                 crate::rl::encode::NUM_PLANES_V7,
                 crate::rl::encode::NUM_PLANES_V8,
                 crate::rl::encode::NUM_PLANES_V9,
-                crate::rl::encode::NUM_PLANES_V10
+                crate::rl::encode::NUM_PLANES_V10,
+                crate::rl::encode::NUM_PLANES_V11
             ));
         }
         let mut off = 12 + hlen;
@@ -269,7 +270,7 @@ mod tests {
     fn v2の重みは足したプレーンが0なら_v1と同じ出力になる() {
         use crate::rl::encode::{
             NUM_PLANES_DEDUCED, NUM_PLANES_V3, NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6, NUM_PLANES_V7,
-            NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10,
+            NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10, NUM_PLANES_V11,
         };
         let bytes = std::fs::read(format!("{FIXTURE}.bin")).unwrap();
         let v1 = PolicyNet::from_bytes(&bytes).unwrap();
@@ -287,6 +288,7 @@ mod tests {
             NUM_PLANES_V8,
             NUM_PLANES_V9,
             NUM_PLANES_V10,
+            NUM_PLANES_V11,
         ] {
             let wide = PolicyNet::from_bytes(&widen_stem(&bytes, planes)).unwrap();
             assert_eq!(wide.planes(), planes);
