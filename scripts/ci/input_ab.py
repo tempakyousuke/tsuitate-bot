@@ -54,6 +54,7 @@ DEFAULTS = {
     "nn_ref": "main",       # tsuitate-nn の ref
     "cross_shards": 4,      # 1つの時点の総当たりを何ランナーに分けるか（1ランナー 5時間の上限に収める）
     "train_run": "",        # 学習を飛ばして、この実行ID の Input A/B の重みで対局と集計だけを回す（空 = 学習から）
+    "mix": "",              # 更新をずらして比べる組 "腕:更新 …"（例 "v11truth:700 v11:1400"）。control / treat は "v11x1400" の形
     "eval_run": "",         # 対局も飛ばして、この実行ID の対局の結果から表だけを作り直す（train_run と一緒に使う）
 }
 JOBS_PER_RUNNER = 4
@@ -93,9 +94,14 @@ def cmd_plan(args):
         raise SystemExit(f"腕の名前は英数字だけ（{bad}）")
     if len(set(names)) != len(names) or len(names) < 2:
         raise SystemExit(f"腕は重複なしで 2つ以上（{names}）")
+    mix = parse_mix(cfg["mix"])
+    for a, _ in mix:
+        if a not in names:
+            raise SystemExit(f"mix の '{a}' が腕（{names}）に無い")
+    targets = [f"{a}x{n}" for a, n in mix] or names
     for k in ("control", "treat"):
-        if cfg[k] not in names:
-            raise SystemExit(f"{k} の '{cfg[k]}' が腕（{names}）に無い")
+        if cfg[k] not in targets:
+            raise SystemExit(f"{k} の '{cfg[k]}' が腕（{targets}）に無い")
     limits = {"seeds": (2, 32), "steps": (1, 100000), "stages": (1, 3), "stage_minutes": (1, 330),
               "export_every": (1, cfg["steps"]), "games": (2, 1000), "horizons": (1, 8),
               "cross_shards": (1, 20)}
@@ -120,7 +126,7 @@ def cmd_plan(args):
     out = {"skip": "false", "shards": json.dumps(shards), "arms": ",".join(arms),
            "extra_arms": json.dumps(extra, ensure_ascii=False), "seeds": ",".join(map(str, seeds)),
            **{k: cfg[k] for k in ("control", "treat", "steps", "stages", "stage_minutes", "export_every", "games",
-                                  "horizons", "refs", "nn_ref", "train_run", "eval_run")},
+                                  "horizons", "refs", "nn_ref", "train_run", "eval_run", "mix")},
            "cross_ids": json.dumps([f"{i}/{cfg['cross_shards']}" for i in range(cfg["cross_shards"])])}
     for k, v in out.items():
         if "\n" in str(v):
@@ -128,6 +134,38 @@ def cmd_plan(args):
         print(f"{k}={v}")
     print(f"腕 {names} × seed {cfg['seeds']} 本 = {len(queue)} 本を {len(shards)} ランナーで、"
           f"{cfg['steps']} 更新まで（{cfg['stages']} 段 × {cfg['stage_minutes']} 分）", file=sys.stderr)
+
+
+def parse_mix(spec: str):
+    """'腕:更新 腕:更新 …' → [(腕, 更新)]"""
+    out = []
+    for w in spec.split():
+        arm, sep, step = w.rpartition(":")
+        if not (sep and ARM_NAME.match(arm) and step.isdigit() and int(step) > 0):
+            raise SystemExit(f"mix の '{w}' は '腕:更新'")
+        out.append((arm, int(step)))
+    if len(set(out)) != len(out):
+        raise SystemExit("mix に同じ組が2つある")
+    return out
+
+
+def cmd_mix(args):
+    """腕ごとに別の更新の重みを、`<dst>/<腕>x<更新>_s<seed>/current_0.bin` に並べる。1更新の時間が違う腕を、
+    学習時間をそろえて比べるため。以後は「更新 0」の総当たりとして扱える（全部の seed がその更新に届いていること）"""
+    dst = pathlib.Path(args.dst)
+    runs = runs_in(pathlib.Path(args.src))
+    for arm, step in parse_mix(args.mix):
+        mine = [(seed, d) for a, seed, d in runs if a == arm]
+        if not mine:
+            raise SystemExit(f"{arm} の run が無い")
+        for seed, d in mine:
+            src = d / f"current_{step}.bin"
+            if not src.exists():
+                raise SystemExit(f"{src} が無い（そこまで進んでいない）")
+            to = dst / f"{arm}x{step}_s{seed}"
+            to.mkdir(parents=True)
+            shutil.copy(src, to / "current_0.bin")
+        print(f"{arm}x{step}: {len(mine)} 本")
 
 
 def runs_in(root: pathlib.Path):
@@ -345,7 +383,8 @@ def cmd_table(args):
                                                             if not r["b"].startswith("ref:")})
         if missing:
             out.append(f"**注意: {step} 更新は {missing} 対の対局が欠けている（総当たりの一部が落ちた）。判定に使わないこと**\n")
-        out.append(f"### {step} 更新（1更新 64局 = 通算 {step * 64:,} 局。1対 {games} 局）\n")
+        out.append(f"### {step} 更新（1更新 64局 = 通算 {step * 64:,} 局。1対 {games} 局）\n" if step else
+                   f"### 更新をずらした比較（名前の x の後ろが更新。1対 {games} 局）\n")
         out.append("行の腕の、列の腕への勝率（seed の組の平均。かっこ内は seed を取り直したときの 95% の幅）。"
                    "対角は同じ入力の seed どうし。\n")
         out.append("| | " + " | ".join(f"vs {a}（{len(by_arm[a])}本）" for a in arms) + " |")
@@ -405,7 +444,7 @@ def cmd_table(args):
             word = f"**{args.treat} は {args.control} より弱い**と言える"
         else:
             word = f"**{args.treat} と {args.control} の差は、この規模では分からない**"
-        head.append(f"最後の時点（{step} 更新）の判定: {word}（{args.treat} {nx}本 対 {args.control} {ny}本、"
+        head.append(f"{f'最後の時点（{step} 更新）' if step else '更新をずらした比較'}の判定: {word}（{args.treat} {nx}本 対 {args.control} {ny}本、"
                     f"勝率 {pct(m)}、seed を取り直したときの幅 {pct(lo)}〜{pct(hi)}、入れ替え検定 p = {p:.3f}）。\n")
     out = head + out
     if args.depend:
@@ -455,6 +494,11 @@ def main():
     m.add_argument("src", help="artifact ごとのディレクトリが並ぶ場所")
     m.add_argument("dst")
     m.set_defaults(func=cmd_merge)
+    x = sub.add_parser("mix", help="腕ごとに別の更新の重みを並べる")
+    x.add_argument("src")
+    x.add_argument("dst")
+    x.add_argument("mix", help="'腕:更新 腕:更新 …'")
+    x.set_defaults(func=cmd_mix)
     h = sub.add_parser("horizons", help="比べる時点を選ぶ")
     h.add_argument("root")
     h.add_argument("--count", type=int, default=4)

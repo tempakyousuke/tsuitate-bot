@@ -73,6 +73,10 @@ on:
         description: "この実行ID の重みで対局と集計だけを回す（空 = 学習から。arms / seeds / nn_ref は元の実行と同じにする）"
         required: false
         default: ""
+      mix:
+        description: '腕ごとに別の更新どうしを比べる（例 "v11truth:700 v11:1400"。control / treat は v11x1400 の形。空 = 同じ更新どうし）'
+        required: false
+        default: ""
       eval_run:
         description: "この実行ID の対局の結果から表だけを作り直す（train_run と一緒に使う。空 = 対局する）"
         required: false
@@ -107,6 +111,7 @@ jobs:
       cross_ids: ${{ steps.p.outputs.cross_ids }}
       train_run: ${{ steps.p.outputs.train_run }}
       eval_run: ${{ steps.p.outputs.eval_run }}
+      mix: ${{ steps.p.outputs.mix }}
     steps:
       - uses: actions/checkout@v5
       - id: p
@@ -128,6 +133,7 @@ jobs:
           IN_CROSS_SHARDS: ${{ github.event.inputs.cross_shards }}
           IN_TRAIN_RUN: ${{ github.event.inputs.train_run }}
           IN_EVAL_RUN: ${{ github.event.inputs.eval_run }}
+          IN_MIX: ${{ github.event.inputs.mix }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -203,10 +209,16 @@ jobs:
       - id: h
         env:
           COUNT: ${{ needs.plan.outputs.horizons }}
+          MIX: ${{ needs.plan.outputs.mix }}
         run: |
           set -euo pipefail
           ls iab
-          steps=$(python3 scripts/ci/input_ab.py horizons iab --count "$COUNT")
+          if [ -n "$MIX" ]; then
+            python3 scripts/ci/input_ab.py mix iab iabmix "$MIX"
+            steps='[0]'
+          else
+            steps=$(python3 scripts/ci/input_ab.py horizons iab --count "$COUNT")
+          fi
           echo "steps=$steps" >> "$GITHUB_OUTPUT"
 
   crossplay:
@@ -239,9 +251,15 @@ jobs:
           SHARD: ${{ matrix.shard }}
           GAMES: ${{ needs.plan.outputs.games }}
           REFS: ${{ needs.plan.outputs.refs }}
+          MIX: ${{ needs.plan.outputs.mix }}
         run: |
           set -euo pipefail
-          python3 scripts/ci/input_ab.py crossplay iab --step "$STEP" --games "$GAMES" --shard "$SHARD" \
+          root=iab
+          if [ -n "$MIX" ]; then
+            python3 scripts/ci/input_ab.py mix iab iabmix "$MIX"
+            root=iabmix
+          fi
+          python3 scripts/ci/input_ab.py crossplay "$root" --step "$STEP" --games "$GAMES" --shard "$SHARD" \
             --arena target/release/arena --out "results/step${STEP}_${SHARD%/*}.jsonl" --refs "$REFS"
       - uses: actions/upload-artifact@v4
         with:
@@ -293,6 +311,7 @@ jobs:
           maturin build --release -m rl-env/Cargo.toml -o wheels
           python -m pip install -q wheels/*.whl
       - name: Depend
+        if: ${{ needs.plan.outputs.mix == '' }}
         # 入力の組をどれだけ読んでいるか（表の添え物。落ちても対局の表は出す）
         continue-on-error: true
         run: |
