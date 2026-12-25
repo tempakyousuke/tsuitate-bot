@@ -365,6 +365,21 @@ python rnad/opening_eval.py robust --cand a.bin [--ref b.bin] --book ~/Develop/t
       測ったのはこのネットが指したときの成績で、学習に使ったときの効果ではない
     - **2つの定跡の比べ方**: `scripts/openings/compare_books.py <前> <後> <line_eval の結果...>`。両方にあるラインは打ち消し合うので、
       差のあるラインに局を寄せたほうが、定跡を丸ごと対局させるより少ない局数で済む（割り当ては `--plan 局数`）
+    - **`rl_openings_v3_filtered_reordered.json`**（2026-12-25）: 精査版 902本の手順を `scripts/openings/reorder_lines.py` で
+      組み替えたもの。`reorder_lines.py rl_openings_v3_filtered.json --out rl_openings_v3_filtered_reordered.json [--report <表.md>]`
+      - 相手の初期配置に触れる手（3段目の歩を取る手など）の手前で切ってファイルにも残さない（23本）。実行時には
+        もともと `quiet_prefix` が切っていたので、これだけでは指す手は変わらない
+      - 行き先が 1〜5段目の手を後回しにし、6〜9段目の手を先に指す。指し終えた形と同じ駒の手の順は変えない。
+        **指す手順が変わるのは 354本**。前へ出る手が先でないと指せない手（飛車が 2六へ出るには 2五歩が先、など）の
+        ために要る前進だけは先に指すので、177本では前へ出る手の後ろに 6段目以内の手が残る（組み替え前は 375本）
+      - 指し終えた形と手数が同じになったラインは1本にまとめる作りだが、**該当は 0本**。`select_lines.py` が
+        手順前後を同じ形として除いているので、手の順を変えても重ならない。ほかのラインの途中までと同じ手順の
+        ライン（129本。組み替え前は 158本）は、方策に渡す時点が違う別の定跡としてまとめていない
+      - 本数も並びも精査版と同じなので、**添字は精査版と一致する**（`cargo test 学習用の定跡ファイル` が検査）
+      - **組み替え前後の勝率**（2026-12-25、`line_eval`、run 51752372998 / 51752375926）: 手順が変わる 354本を同じ seed で
+        12局ずつ（ライン側 rl_distill9_v1、相手は第2版の定跡を内蔵した rl_distill9_v1）。前 50.5%・後 50.8%、ラインごとの
+        ペア差 +0.35pt ±1.35、定跡全体（全ライン同じ確率）では **+0.14pt ±0.53** = 差は見えない。
+        学習に使ったときの効果は測っていない
 - arena（Rust の `bin/arena`）には 2026-11-01 に序盤の強制を入れた（`ARENA_OPEN_BOOK` / `ARENA_OPEN_P` /
   `ARENA_OPEN_LEN`。`selfplay::forced_book_from_env` と `rl::forced::ForcedOpening`。止め方は env と同じで、
   重みは系統ごとに同じ確率）。**用途は問題の採掘の局面の多様化だけ**（mine-tsume.yml / mine-escape.yml）。
