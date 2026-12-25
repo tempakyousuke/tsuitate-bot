@@ -54,6 +54,7 @@ DEFAULTS = {
     "nn_ref": "main",       # tsuitate-nn の ref
     "cross_shards": 4,      # 1つの時点の総当たりを何ランナーに分けるか（1ランナー 5時間の上限に収める）
     "train_run": "",        # 学習を飛ばして、この実行ID の Input A/B の重みで対局と集計だけを回す（空 = 学習から）
+    "eval_run": "",         # 対局も飛ばして、この実行ID の対局の結果から表だけを作り直す（train_run と一緒に使う）
 }
 JOBS_PER_RUNNER = 4
 ARM_NAME = re.compile(r"[A-Za-z0-9]+\Z")
@@ -101,9 +102,12 @@ def cmd_plan(args):
     for k, (lo, hi) in limits.items():
         if not lo <= cfg[k] <= hi:
             raise SystemExit(f"{k} は {lo}〜{hi}（{cfg[k]}）")
-    cfg["train_run"] = str(cfg["train_run"])
-    if cfg["train_run"] and not cfg["train_run"].isdigit():
-        raise SystemExit(f"train_run は実行ID の数字（{cfg['train_run']}）")
+    for k in ("train_run", "eval_run"):
+        cfg[k] = str(cfg[k])
+        if cfg[k] and not cfg[k].isdigit():
+            raise SystemExit(f"{k} は実行ID の数字（{cfg[k]}）")
+    if cfg["eval_run"] and not cfg["train_run"]:
+        raise SystemExit("eval_run は train_run と一緒に使う（学習の進みの表に重みとログが要る）")
     if cfg["games"] % 2:
         raise SystemExit("games は偶数（先後を半分ずつ）")
     seeds = list(range(1, cfg["seeds"] + 1))
@@ -116,7 +120,7 @@ def cmd_plan(args):
     out = {"skip": "false", "shards": json.dumps(shards), "arms": ",".join(arms),
            "extra_arms": json.dumps(extra, ensure_ascii=False), "seeds": ",".join(map(str, seeds)),
            **{k: cfg[k] for k in ("control", "treat", "steps", "stages", "stage_minutes", "export_every", "games",
-                                  "horizons", "refs", "nn_ref", "train_run")},
+                                  "horizons", "refs", "nn_ref", "train_run", "eval_run")},
            "cross_ids": json.dumps([f"{i}/{cfg['cross_shards']}" for i in range(cfg["cross_shards"])])}
     for k, v in out.items():
         if "\n" in str(v):
@@ -426,6 +430,21 @@ def cmd_table(args):
     print("\n".join(out))
 
 
+def cmd_annotate(args):
+    """表を Actions の注記（::notice）として出す。ログや artifact の置き場に届かない環境でも、API の
+    check-runs/<ジョブID>/annotations で読めるように。1件が長いと切られるので行の区切りで分ける（1ステップ 10件まで）"""
+    chunks, cur = [], ""
+    for line in pathlib.Path(args.file).read_text().splitlines(keepends=True):
+        if cur and len(cur) + len(line) > args.size:
+            chunks.append(cur)
+            cur = ""
+        cur += line
+    chunks.append(cur)
+    for i, c in enumerate(chunks[:10]):
+        body = c.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::notice title=report {i + 1}/{len(chunks)}::{body}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -456,6 +475,10 @@ def main():
     t.add_argument("--treat", required=True)
     t.add_argument("--depend", nargs="*", default=[], help="tsuitate-nn の input_ab.py depend の出力")
     t.set_defaults(func=cmd_table)
+    n = sub.add_parser("annotate", help="表を Actions の注記として出す")
+    n.add_argument("file")
+    n.add_argument("--size", type=int, default=3000, help="1件の文字数の上限")
+    n.set_defaults(func=cmd_annotate)
     args = ap.parse_args()
     args.func(args)
 

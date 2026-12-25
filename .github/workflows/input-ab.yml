@@ -73,6 +73,10 @@ on:
         description: "この実行ID の重みで対局と集計だけを回す（空 = 学習から。arms / seeds / nn_ref は元の実行と同じにする）"
         required: false
         default: ""
+      eval_run:
+        description: "この実行ID の対局の結果から表だけを作り直す（train_run と一緒に使う。空 = 対局する）"
+        required: false
+        default: ""
   push:
     paths:
       - ".github/ci/input-ab.request.json"
@@ -102,6 +106,7 @@ jobs:
       nn_ref: ${{ steps.p.outputs.nn_ref }}
       cross_ids: ${{ steps.p.outputs.cross_ids }}
       train_run: ${{ steps.p.outputs.train_run }}
+      eval_run: ${{ steps.p.outputs.eval_run }}
     steps:
       - uses: actions/checkout@v5
       - id: p
@@ -122,6 +127,7 @@ jobs:
           IN_NN_REF: ${{ github.event.inputs.nn_ref }}
           IN_CROSS_SHARDS: ${{ github.event.inputs.cross_shards }}
           IN_TRAIN_RUN: ${{ github.event.inputs.train_run }}
+          IN_EVAL_RUN: ${{ github.event.inputs.eval_run }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -205,7 +211,7 @@ jobs:
 
   crossplay:
     needs: [plan, horizons]
-    if: ${{ !cancelled() && needs.horizons.result == 'success' }}
+    if: ${{ !cancelled() && needs.horizons.result == 'success' && needs.plan.outputs.eval_run == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
@@ -269,6 +275,8 @@ jobs:
           pattern: iab-eval-*
           path: results
           merge-multiple: true
+          run-id: ${{ needs.plan.outputs.eval_run || github.run_id }}
+          github-token: ${{ needs.plan.outputs.eval_run && github.token || '' }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -309,6 +317,7 @@ jobs:
           { echo; echo "### 学習の進み（直近 50 更新の平均）"; echo; python nn/rnad/input_ab.py status iab; } >> report/table.md
           # ログにも出す（gh が無い環境からはジョブサマリーを読めない）
           tee -a "$GITHUB_STEP_SUMMARY" < report/table.md
+          python3 scripts/ci/input_ab.py annotate report/table.md
       - uses: actions/upload-artifact@v4
         with:
           name: input-ab-report
