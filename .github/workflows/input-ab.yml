@@ -7,7 +7,8 @@ name: Input A/B
 #   1. 手動起動: gh workflow run input-ab.yml --ref <ブランチ> -f arms="v4 v5" -f seeds=8
 #   2. `.github/ci/input-ab.request.json` を含む push（例は input-ab.request.example.json。削除の push は何もしない）
 # 流れ: plan → train1 → train2 → train3（学習。1段 = 1ランナー 4本を stage_minutes 分まで。届かなければ次の段が
-# checkpoint から続ける）→ horizons（比べる時点を選ぶ）→ crossplay（時点ごとに総当たり）→ report（表と判定）。
+# checkpoint から続ける）→ horizons（比べる時点を選ぶ）→ crossplay（時点 × 分担ごとに総当たり）→ report（表と判定）。
+# train_run に前の実行ID を渡すと学習を飛ばし、その重みで horizons から回す（総当たりだけが落ちたとき）。
 # 学習側は tsuitate-nn の rnad/input_ab.py、対局と集計は scripts/ci/input_ab.py。
 on:
   workflow_dispatch:
@@ -64,12 +65,29 @@ on:
         description: "tsuitate-nn の ref"
         required: false
         default: "main"
+      cross_shards:
+        description: "1つの時点の総当たりを分けるランナーの数"
+        required: false
+        default: "4"
+      train_run:
+        description: "この実行ID の重みで対局と集計だけを回す（空 = 学習から。arms / seeds / nn_ref は元の実行と同じにする）"
+        required: false
+        default: ""
+      mix:
+        description: '腕ごとに別の更新どうしを比べる（例 "v11truth:700 v11:1400"。control / treat は v11x1400 の形。空 = 同じ更新どうし）'
+        required: false
+        default: ""
+      eval_run:
+        description: "この実行ID の対局の結果から表だけを作り直す（train_run と一緒に使う。空 = 対局する）"
+        required: false
+        default: ""
   push:
     paths:
       - ".github/ci/input-ab.request.json"
 
 permissions:
   contents: read
+  actions: read # train_run: 別の実行の artifact を取る
 
 jobs:
   plan:
@@ -90,6 +108,10 @@ jobs:
       horizons: ${{ steps.p.outputs.horizons }}
       refs: ${{ steps.p.outputs.refs }}
       nn_ref: ${{ steps.p.outputs.nn_ref }}
+      cross_ids: ${{ steps.p.outputs.cross_ids }}
+      train_run: ${{ steps.p.outputs.train_run }}
+      eval_run: ${{ steps.p.outputs.eval_run }}
+      mix: ${{ steps.p.outputs.mix }}
     steps:
       - uses: actions/checkout@v5
       - id: p
@@ -108,6 +130,10 @@ jobs:
           IN_HORIZONS: ${{ github.event.inputs.horizons }}
           IN_REFS: ${{ github.event.inputs.refs }}
           IN_NN_REF: ${{ github.event.inputs.nn_ref }}
+          IN_CROSS_SHARDS: ${{ github.event.inputs.cross_shards }}
+          IN_TRAIN_RUN: ${{ github.event.inputs.train_run }}
+          IN_EVAL_RUN: ${{ github.event.inputs.eval_run }}
+          IN_MIX: ${{ github.event.inputs.mix }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -120,7 +146,7 @@ jobs:
 
   train1:
     needs: plan
-    if: ${{ needs.plan.outputs.skip != 'true' }}
+    if: ${{ needs.plan.outputs.skip != 'true' && needs.plan.outputs.train_run == '' }}
     uses: ./.github/workflows/input-ab-train.yml
     with:
       stage: 1
@@ -136,7 +162,7 @@ jobs:
   train2:
     needs: [plan, train1]
     # 前の段でランナーが落ちていても続ける（落ちたシャードは最初から回し直す）
-    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && fromJson(needs.plan.outputs.stages) >= 2 }}
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.train_run == '' && fromJson(needs.plan.outputs.stages) >= 2 }}
     uses: ./.github/workflows/input-ab-train.yml
     with:
       stage: 2
@@ -151,7 +177,7 @@ jobs:
 
   train3:
     needs: [plan, train1, train2]
-    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && fromJson(needs.plan.outputs.stages) >= 3 }}
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.train_run == '' && fromJson(needs.plan.outputs.stages) >= 3 }}
     uses: ./.github/workflows/input-ab-train.yml
     with:
       stage: 3
@@ -176,32 +202,43 @@ jobs:
         with:
           pattern: iab-train-s*
           path: parts
+          run-id: ${{ needs.plan.outputs.train_run || github.run_id }}
+          github-token: ${{ needs.plan.outputs.train_run && github.token || '' }}
       - name: Merge
         run: python3 scripts/ci/input_ab.py merge parts iab
       - id: h
         env:
           COUNT: ${{ needs.plan.outputs.horizons }}
+          MIX: ${{ needs.plan.outputs.mix }}
         run: |
           set -euo pipefail
           ls iab
-          steps=$(python3 scripts/ci/input_ab.py horizons iab --count "$COUNT")
+          if [ -n "$MIX" ]; then
+            python3 scripts/ci/input_ab.py mix iab iabmix "$MIX"
+            steps='[0]'
+          else
+            steps=$(python3 scripts/ci/input_ab.py horizons iab --count "$COUNT")
+          fi
           echo "steps=$steps" >> "$GITHUB_OUTPUT"
 
   crossplay:
     needs: [plan, horizons]
-    if: ${{ !cancelled() && needs.horizons.result == 'success' }}
+    if: ${{ !cancelled() && needs.horizons.result == 'success' && needs.plan.outputs.eval_run == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
         step: ${{ fromJson(needs.horizons.outputs.steps) }}
+        shard: ${{ fromJson(needs.plan.outputs.cross_ids) }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           pattern: iab-train-s*
           path: parts
+          run-id: ${{ needs.plan.outputs.train_run || github.run_id }}
+          github-token: ${{ needs.plan.outputs.train_run && github.token || '' }}
       - name: Merge
         run: python3 scripts/ci/input_ab.py merge parts iab
       - uses: dtolnay/rust-toolchain@stable
@@ -211,15 +248,22 @@ jobs:
       - name: Crossplay
         env:
           STEP: ${{ matrix.step }}
+          SHARD: ${{ matrix.shard }}
           GAMES: ${{ needs.plan.outputs.games }}
           REFS: ${{ needs.plan.outputs.refs }}
+          MIX: ${{ needs.plan.outputs.mix }}
         run: |
           set -euo pipefail
-          python3 scripts/ci/input_ab.py crossplay iab --step "$STEP" --games "$GAMES" \
-            --arena target/release/arena --out "results/step$STEP.jsonl" --refs "$REFS"
+          root=iab
+          if [ -n "$MIX" ]; then
+            python3 scripts/ci/input_ab.py mix iab iabmix "$MIX"
+            root=iabmix
+          fi
+          python3 scripts/ci/input_ab.py crossplay "$root" --step "$STEP" --games "$GAMES" --shard "$SHARD" \
+            --arena target/release/arena --out "results/step${STEP}_${SHARD%/*}.jsonl" --refs "$REFS"
       - uses: actions/upload-artifact@v4
         with:
-          name: iab-eval-${{ matrix.step }}
+          name: iab-eval-${{ matrix.step }}-${{ strategy.job-index }}
           path: results
           if-no-files-found: error
 
@@ -240,6 +284,8 @@ jobs:
         with:
           pattern: iab-train-s*
           path: parts
+          run-id: ${{ needs.plan.outputs.train_run || github.run_id }}
+          github-token: ${{ needs.plan.outputs.train_run && github.token || '' }}
       - name: Merge
         run: python3 scripts/ci/input_ab.py merge parts iab
       - uses: actions/download-artifact@v4
@@ -247,6 +293,8 @@ jobs:
           pattern: iab-eval-*
           path: results
           merge-multiple: true
+          run-id: ${{ needs.plan.outputs.eval_run || github.run_id }}
+          github-token: ${{ needs.plan.outputs.eval_run && github.token || '' }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -263,6 +311,7 @@ jobs:
           maturin build --release -m rl-env/Cargo.toml -o wheels
           python -m pip install -q wheels/*.whl
       - name: Depend
+        if: ${{ needs.plan.outputs.mix == '' }}
         # 入力の組をどれだけ読んでいるか（表の添え物。落ちても対局の表は出す）
         continue-on-error: true
         run: |
@@ -287,6 +336,7 @@ jobs:
           { echo; echo "### 学習の進み（直近 50 更新の平均）"; echo; python nn/rnad/input_ab.py status iab; } >> report/table.md
           # ログにも出す（gh が無い環境からはジョブサマリーを読めない）
           tee -a "$GITHUB_STEP_SUMMARY" < report/table.md
+          python3 scripts/ci/input_ab.py annotate report/table.md
       - uses: actions/upload-artifact@v4
         with:
           name: input-ab-report

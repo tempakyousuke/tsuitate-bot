@@ -52,6 +52,10 @@ DEFAULTS = {
     "horizons": 4,          # 比べる時点の数（共通の書き出しから等間隔に選ぶ。最後は必ず入る）
     "refs": "heuristic rl_v15",  # 基準の相手（絶対的な強さの目安。スペース区切りの戦略名）
     "nn_ref": "main",       # tsuitate-nn の ref
+    "cross_shards": 4,      # 1つの時点の総当たりを何ランナーに分けるか（1ランナー 5時間の上限に収める）
+    "train_run": "",        # 学習を飛ばして、この実行ID の Input A/B の重みで対局と集計だけを回す（空 = 学習から）
+    "mix": "",              # 更新をずらして比べる組 "腕:更新 …"（例 "v11truth:700 v11:1400"）。control / treat は "v11x1400" の形
+    "eval_run": "",         # 対局も飛ばして、この実行ID の対局の結果から表だけを作り直す（train_run と一緒に使う）
 }
 JOBS_PER_RUNNER = 4
 ARM_NAME = re.compile(r"[A-Za-z0-9]+\Z")
@@ -90,14 +94,26 @@ def cmd_plan(args):
         raise SystemExit(f"腕の名前は英数字だけ（{bad}）")
     if len(set(names)) != len(names) or len(names) < 2:
         raise SystemExit(f"腕は重複なしで 2つ以上（{names}）")
+    mix = parse_mix(cfg["mix"])
+    for a, _ in mix:
+        if a not in names:
+            raise SystemExit(f"mix の '{a}' が腕（{names}）に無い")
+    targets = [f"{a}x{n}" for a, n in mix] or names
     for k in ("control", "treat"):
-        if cfg[k] not in names:
-            raise SystemExit(f"{k} の '{cfg[k]}' が腕（{names}）に無い")
+        if cfg[k] not in targets:
+            raise SystemExit(f"{k} の '{cfg[k]}' が腕（{targets}）に無い")
     limits = {"seeds": (2, 32), "steps": (1, 100000), "stages": (1, 3), "stage_minutes": (1, 330),
-              "export_every": (1, cfg["steps"]), "games": (2, 1000), "horizons": (1, 8)}
+              "export_every": (1, cfg["steps"]), "games": (2, 1000), "horizons": (1, 8),
+              "cross_shards": (1, 20)}
     for k, (lo, hi) in limits.items():
         if not lo <= cfg[k] <= hi:
             raise SystemExit(f"{k} は {lo}〜{hi}（{cfg[k]}）")
+    for k in ("train_run", "eval_run"):
+        cfg[k] = str(cfg[k])
+        if cfg[k] and not cfg[k].isdigit():
+            raise SystemExit(f"{k} は実行ID の数字（{cfg[k]}）")
+    if cfg["eval_run"] and not cfg["train_run"]:
+        raise SystemExit("eval_run は train_run と一緒に使う（学習の進みの表に重みとログが要る）")
     if cfg["games"] % 2:
         raise SystemExit("games は偶数（先後を半分ずつ）")
     seeds = list(range(1, cfg["seeds"] + 1))
@@ -110,13 +126,52 @@ def cmd_plan(args):
     out = {"skip": "false", "shards": json.dumps(shards), "arms": ",".join(arms),
            "extra_arms": json.dumps(extra, ensure_ascii=False), "seeds": ",".join(map(str, seeds)),
            **{k: cfg[k] for k in ("control", "treat", "steps", "stages", "stage_minutes", "export_every", "games",
-                                  "horizons", "refs", "nn_ref")}}
+                                  "horizons", "refs", "nn_ref", "train_run", "eval_run", "mix")},
+           "cross_ids": json.dumps([f"{i}/{cfg['cross_shards']}" for i in range(cfg["cross_shards"])])}
     for k, v in out.items():
         if "\n" in str(v):
             raise SystemExit(f"{k} に改行がある")
         print(f"{k}={v}")
     print(f"腕 {names} × seed {cfg['seeds']} 本 = {len(queue)} 本を {len(shards)} ランナーで、"
           f"{cfg['steps']} 更新まで（{cfg['stages']} 段 × {cfg['stage_minutes']} 分）", file=sys.stderr)
+
+
+def parse_mix(spec: str):
+    """'腕:更新 腕:更新 …' → [(腕, 更新)]"""
+    out = []
+    for w in spec.split():
+        arm, sep, step = w.rpartition(":")
+        if not (sep and ARM_NAME.match(arm) and step.isdigit() and int(step) > 0):
+            raise SystemExit(f"mix の '{w}' は '腕:更新'")
+        out.append((arm, int(step)))
+    if len(set(out)) != len(out):
+        raise SystemExit("mix に同じ組が2つある")
+    return out
+
+
+def cmd_mix(args):
+    """腕ごとに別の更新の重みを、`<dst>/<腕>x<更新>_s<seed>/current_0.bin` に並べる。1更新の時間が違う腕を、
+    学習時間をそろえて比べるため。以後は「更新 0」の総当たりとして扱える（その更新に届いていない seed は警告を出して外す。
+    半分も届いていなければ止める）"""
+    dst = pathlib.Path(args.dst)
+    runs = runs_in(pathlib.Path(args.src))
+    for arm, step in parse_mix(args.mix):
+        mine = [(seed, d) for a, seed, d in runs if a == arm]
+        if not mine:
+            raise SystemExit(f"{arm} の run が無い")
+        n = 0
+        for seed, d in mine:
+            src = d / f"current_{step}.bin"
+            if not src.exists():
+                print(f"::warning::{arm}_s{seed} は更新 {step} に届いていないので外す")
+                continue
+            n += 1
+            to = dst / f"{arm}x{step}_s{seed}"
+            to.mkdir(parents=True)
+            shutil.copy(src, to / "current_0.bin")
+        if 2 * n < len(mine):
+            raise SystemExit(f"{arm}x{step}: 更新 {step} に届いたのは {len(mine)} 本中 {n} 本だけ")
+        print(f"{arm}x{step}: {n} 本")
 
 
 def runs_in(root: pathlib.Path):
@@ -202,7 +257,16 @@ def strategy_name(path: pathlib.Path) -> str:
     return f"open:book:rl_policy:{path.resolve()}"
 
 
+def parse_shard(spec: str):
+    """'i/n' → (i, n)（0 ≤ i < n）"""
+    i, sep, n = spec.partition("/")
+    if not (sep and i.isdigit() and n.isdigit() and int(i) < int(n)):
+        raise SystemExit(f"--shard {spec} は 'i/n'（0 ≤ i < n）")
+    return int(i), int(n)
+
+
 def cmd_crossplay(args):
+    shard, shards = parse_shard(args.shard)
     root = pathlib.Path(args.root)
     nets = [(f"{arm}_s{seed}", d / f"current_{args.step}.bin") for arm, seed, d in runs_in(root)]
     nets = [(name, p) for name, p in nets if p.exists()]
@@ -215,8 +279,10 @@ def cmd_crossplay(args):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".one.jsonl")
     rows = []
+    pair = itertools.count()
     for i, (name, path) in enumerate(nets):
-        opponents = [strategy_name(p) for _, p in nets[i + 1:]] + refs
+        # 対に通し番号を振って分担を決める（相手の一部だけになっても、対ごとの局数は変わらない）
+        opponents = [o for o in [strategy_name(p) for _, p in nets[i + 1:]] + refs if next(pair) % shards == shard]
         if not opponents:
             continue
         env = dict(os.environ, ARENA_JSON=str(tmp), ARENA_MATCH_SEED=str(args.match_seed + args.step))
@@ -319,7 +385,12 @@ def cmd_table(args):
         arms = sorted({arm_of(n) for n in names})
         by_arm = {a: [n for n in names if arm_of(n) == a] for a in arms}
         games = rs[0]["games"]
-        out.append(f"### {step} 更新（1更新 64局 = 通算 {step * 64:,} 局。1対 {games} 局）\n")
+        missing = len(names) * (len(names) - 1) // 2 - len({frozenset((r["a"], r["b"])) for r in rs
+                                                            if not r["b"].startswith("ref:")})
+        if missing:
+            out.append(f"**注意: {step} 更新は {missing} 対の対局が欠けている（総当たりの一部が落ちた）。判定に使わないこと**\n")
+        out.append(f"### {step} 更新（1更新 64局 = 通算 {step * 64:,} 局。1対 {games} 局）\n" if step else
+                   f"### 更新をずらした比較（名前の x の後ろが更新。1対 {games} 局）\n")
         out.append("行の腕の、列の腕への勝率（seed の組の平均。かっこ内は seed を取り直したときの 95% の幅）。"
                    "対角は同じ入力の seed どうし。\n")
         out.append("| | " + " | ".join(f"vs {a}（{len(by_arm[a])}本）" for a in arms) + " |")
@@ -379,7 +450,7 @@ def cmd_table(args):
             word = f"**{args.treat} は {args.control} より弱い**と言える"
         else:
             word = f"**{args.treat} と {args.control} の差は、この規模では分からない**"
-        head.append(f"最後の時点（{step} 更新）の判定: {word}（{args.treat} {nx}本 対 {args.control} {ny}本、"
+        head.append(f"{f'最後の時点（{step} 更新）' if step else '更新をずらした比較'}の判定: {word}（{args.treat} {nx}本 対 {args.control} {ny}本、"
                     f"勝率 {pct(m)}、seed を取り直したときの幅 {pct(lo)}〜{pct(hi)}、入れ替え検定 p = {p:.3f}）。\n")
     out = head + out
     if args.depend:
@@ -404,6 +475,21 @@ def cmd_table(args):
     print("\n".join(out))
 
 
+def cmd_annotate(args):
+    """表を Actions の注記（::notice）として出す。ログや artifact の置き場に届かない環境でも、API の
+    check-runs/<ジョブID>/annotations で読めるように。1件が長いと切られるので行の区切りで分ける（1ステップ 10件まで）"""
+    chunks, cur = [], ""
+    for line in pathlib.Path(args.file).read_text().splitlines(keepends=True):
+        if cur and len(cur) + len(line) > args.size:
+            chunks.append(cur)
+            cur = ""
+        cur += line
+    chunks.append(cur)
+    for i, c in enumerate(chunks[:10]):
+        body = c.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::notice title=report {i + 1}/{len(chunks)}::{body}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -414,6 +500,11 @@ def main():
     m.add_argument("src", help="artifact ごとのディレクトリが並ぶ場所")
     m.add_argument("dst")
     m.set_defaults(func=cmd_merge)
+    x = sub.add_parser("mix", help="腕ごとに別の更新の重みを並べる")
+    x.add_argument("src")
+    x.add_argument("dst")
+    x.add_argument("mix", help="'腕:更新 腕:更新 …'")
+    x.set_defaults(func=cmd_mix)
     h = sub.add_parser("horizons", help="比べる時点を選ぶ")
     h.add_argument("root")
     h.add_argument("--count", type=int, default=4)
@@ -425,6 +516,7 @@ def main():
     c.add_argument("--arena", required=True, help="arena のバイナリ")
     c.add_argument("--out", required=True)
     c.add_argument("--refs", default="", help="基準の相手（スペース区切りの戦略名。絶対的な強さの目安）")
+    c.add_argument("--shard", default="0/1", help="対を n 個に分けたうちの i 番目だけを回す（'i/n'）")
     c.add_argument("--match-seed", type=int, default=20261122)
     c.set_defaults(func=cmd_crossplay)
     t = sub.add_parser("table", help="表と判定")
@@ -433,6 +525,10 @@ def main():
     t.add_argument("--treat", required=True)
     t.add_argument("--depend", nargs="*", default=[], help="tsuitate-nn の input_ab.py depend の出力")
     t.set_defaults(func=cmd_table)
+    n = sub.add_parser("annotate", help="表を Actions の注記として出す")
+    n.add_argument("file")
+    n.add_argument("--size", type=int, default=3000, help="1件の文字数の上限")
+    n.set_defaults(func=cmd_annotate)
     args = ap.parse_args()
     args.func(args)
 
