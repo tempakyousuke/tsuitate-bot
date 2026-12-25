@@ -61,7 +61,7 @@ impl PolicyNet {
         .map_err(|e| e.to_string())?;
         if obs_len(header.planes).is_none() {
             return Err(format!(
-                "入力プレーン数 {} に対応するエンコーダが無い（v1 = {NUM_PLANES}、v2 = {}、v3 = {}、v4 = {}、v5 = {}、v6 = {}、v7 = {}、v8 = {}、v9 = {}、v10 = {}、v11 = {}）",
+                "入力プレーン数 {} に対応するエンコーダが無い（v1 = {NUM_PLANES}、v2 = {}、v3 = {}、v4 = {}、v5 = {}、v6 = {}、v7 = {}、v8 = {}、v9 = {}、v10 = {}、v11 = {}、v12 = {}）",
                 header.planes,
                 crate::rl::encode::NUM_PLANES_DEDUCED,
                 crate::rl::encode::NUM_PLANES_V3,
@@ -72,7 +72,8 @@ impl PolicyNet {
                 crate::rl::encode::NUM_PLANES_V8,
                 crate::rl::encode::NUM_PLANES_V9,
                 crate::rl::encode::NUM_PLANES_V10,
-                crate::rl::encode::NUM_PLANES_V11
+                crate::rl::encode::NUM_PLANES_V11,
+                crate::rl::encode::NUM_PLANES_V12
             ));
         }
         let mut off = 12 + hlen;
@@ -271,6 +272,7 @@ mod tests {
         use crate::rl::encode::{
             NUM_PLANES_DEDUCED, NUM_PLANES_V3, NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6, NUM_PLANES_V7,
             NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10, NUM_PLANES_V11,
+            NUM_PLANES_V12,
         };
         let bytes = std::fs::read(format!("{FIXTURE}.bin")).unwrap();
         let v1 = PolicyNet::from_bytes(&bytes).unwrap();
@@ -289,6 +291,7 @@ mod tests {
             NUM_PLANES_V9,
             NUM_PLANES_V10,
             NUM_PLANES_V11,
+            NUM_PLANES_V12,
         ] {
             let wide = PolicyNet::from_bytes(&widen_stem(&bytes, planes)).unwrap();
             assert_eq!(wide.planes(), planes);

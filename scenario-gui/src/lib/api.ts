@@ -190,7 +190,7 @@ export interface PlaneView {
   index: number | null;
   group: string;
   label: string;
-  /** 足したエンコーダの版（"v1"〜"v11"） */
+  /** 足したエンコーダの版（"v1"〜"v12"） */
   version: string;
   /** 全面に同じ値を入れるプレーンなら、その値 */
   scalar: number | null;

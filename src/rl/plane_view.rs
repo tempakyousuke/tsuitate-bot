@@ -14,7 +14,7 @@ use crate::protocol::PlayerView;
 use crate::rl::action::{index_square, normalize};
 use crate::rl::encode::{
     self as e, HISTORY_MOVES, NUM_PLANES, NUM_PLANES_DEDUCED, NUM_PLANES_V3, NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6,
-    NUM_PLANES_V7, NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10, NUM_PLANES_V11,
+    NUM_PLANES_V7, NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10, NUM_PLANES_V11, NUM_PLANES_V12,
 };
 use crate::selfplay::{MAX_FOULS, MAX_PLIES};
 
@@ -32,7 +32,7 @@ pub struct PlaneView {
     /// 組の見出し
     pub group: &'static str,
     pub label: String,
-    /// 足したエンコーダの版（"v1"〜"v11"）
+    /// 足したエンコーダの版（"v1"〜"v12"）
     pub version: &'static str,
     /// 全面に同じ値を入れるプレーンなら、その値
     pub scalar: Option<f32>,
@@ -146,6 +146,10 @@ fn layout() -> Vec<Spec> {
     }
     add(e::E_CARRIED_BLOCK, G_FOUL, "持ち越した遮り: 過去の飛び駒の反則の間のマス（1/マス数×鮮度）".into(), Unit::Board);
     // 王手と確定事実
+    add(e::E_EMPTY_FRESH, G_FACT, "相手の駒がいないと最後に確かめてからの鮮度（自駒がいた・通った・着地した）".into(), Unit::Board);
+    add(e::E_SEEN_FRESH, G_FACT, "相手の駒を最後に見てからの鮮度（取られたマス・反則から確定したマス）".into(), Unit::Board);
+    add(e::E_CHECK_RESOLVE + e::CR_SQUARE, G_FACT, "玉以外の駒がそのマスへ行けば王手が消える割合".into(), Unit::Board);
+    add(e::E_CHECK_RESOLVE + e::CR_CONTACT, G_STATE, "王手駒の候補が隣か桂の位置にある割合".into(), Unit::Raw);
     add(e::P_CHECKED_KING, G_FACT, "王手されたときの自玉の位置（鮮度）".into(), Unit::Board);
     add(e::P_GAVE_CHECK, G_FACT, "王手をかけた手の移動先（鮮度）".into(), Unit::Board);
     add(e::D_OCC, G_FACT, "相手の駒がいると確定したマス".into(), Unit::Board);
@@ -246,7 +250,8 @@ fn version_of(index: usize) -> &'static str {
         i if i < NUM_PLANES_V8 => "v8",
         i if i < NUM_PLANES_V9 => "v9",
         i if i < NUM_PLANES_V10 => "v10",
-        _ => "v11",
+        i if i < NUM_PLANES_V11 => "v11",
+        _ => "v12",
     }
 }
 
@@ -272,10 +277,10 @@ fn note_of(unit: Unit, v: f32) -> Option<String> {
     }
 }
 
-/// `view` の側の観測から作った入力（エンコーダ v11 の全プレーン）を、表示する順に返す
+/// `view` の側の観測から作った入力（エンコーダ v12 の全プレーン）を、表示する順に返す
 pub fn plane_views(view: &PlayerView, log: &ObservationLog, foul_tried: &HashSet<String>) -> Vec<PlaneView> {
     let color = view.your_color;
-    let buf = e::encode_planes(NUM_PLANES_V11, view, log, foul_tried);
+    let buf = e::encode_planes(NUM_PLANES_V12, view, log, foul_tried);
     // マス番号（正規化済み）→ 実際のマス。`normalize` は自分自身が逆変換
     let square = |i: usize| make_usi_square(normalize(index_square(i), color));
     layout()
@@ -318,7 +323,7 @@ mod tests {
     fn 見出しは全部のプレーンをちょうど1回ずつ覆う() {
         let mut seen: Vec<usize> = layout().iter().map(|s| s.index).collect();
         seen.sort();
-        assert_eq!(seen, (0..NUM_PLANES_V11).collect::<Vec<_>>());
+        assert_eq!(seen, (0..NUM_PLANES_V12).collect::<Vec<_>>());
         // 版の境目は v3 以降の組の並びと合う
         for (name, start, n) in EXTRA_PLANE_GROUPS {
             let want = match name {
@@ -330,6 +335,7 @@ mod tests {
                 "checkers8" | "checker_memo8" | "king_tight6" | "hand_total" => "v9",
                 "king_free" | "opp_seq" | "king_tight9" => "v10",
                 "move_fouls" | "carried_block" => "v11",
+                "empty_fresh" | "seen_fresh" | "check_resolve" => "v12",
                 _ => "v6",
             };
             for i in start..start + n {
@@ -353,7 +359,7 @@ mod tests {
             for me in [Color::Sente, Color::Gote] {
                 let view = make_view(&rep.pos, me, &rep.fouls);
                 let log = &rep.logs[side_idx(me)];
-                let buf = e::encode_planes(NUM_PLANES_V11, &view, log, &none);
+                let buf = e::encode_planes(NUM_PLANES_V12, &view, log, &none);
                 for spec in &specs {
                     let plane = &buf[spec.index * 81..(spec.index + 1) * 81];
                     if !matches!(spec.unit, Unit::Board) {
@@ -366,7 +372,7 @@ mod tests {
                     }
                 }
                 let views = plane_views(&view, log, &none);
-                assert_eq!(views.len(), NUM_PLANES_V11);
+                assert_eq!(views.len(), NUM_PLANES_V12);
                 let at = |index: usize| views.iter().find(|v| v.index == Some(index)).unwrap();
                 // 自玉のプレーンは自玉のマス1つだけ
                 let king_role = e::ROLES.iter().position(|r| *r == Role::King).unwrap();
