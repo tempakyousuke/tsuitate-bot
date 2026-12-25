@@ -151,21 +151,27 @@ def parse_mix(spec: str):
 
 def cmd_mix(args):
     """腕ごとに別の更新の重みを、`<dst>/<腕>x<更新>_s<seed>/current_0.bin` に並べる。1更新の時間が違う腕を、
-    学習時間をそろえて比べるため。以後は「更新 0」の総当たりとして扱える（全部の seed がその更新に届いていること）"""
+    学習時間をそろえて比べるため。以後は「更新 0」の総当たりとして扱える（その更新に届いていない seed は警告を出して外す。
+    半分も届いていなければ止める）"""
     dst = pathlib.Path(args.dst)
     runs = runs_in(pathlib.Path(args.src))
     for arm, step in parse_mix(args.mix):
         mine = [(seed, d) for a, seed, d in runs if a == arm]
         if not mine:
             raise SystemExit(f"{arm} の run が無い")
+        n = 0
         for seed, d in mine:
             src = d / f"current_{step}.bin"
             if not src.exists():
-                raise SystemExit(f"{src} が無い（そこまで進んでいない）")
+                print(f"::warning::{arm}_s{seed} は更新 {step} に届いていないので外す")
+                continue
+            n += 1
             to = dst / f"{arm}x{step}_s{seed}"
             to.mkdir(parents=True)
             shutil.copy(src, to / "current_0.bin")
-        print(f"{arm}x{step}: {len(mine)} 本")
+        if 2 * n < len(mine):
+            raise SystemExit(f"{arm}x{step}: 更新 {step} に届いたのは {len(mine)} 本中 {n} 本だけ")
+        print(f"{arm}x{step}: {n} 本")
 
 
 def runs_in(root: pathlib.Path):
