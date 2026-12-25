@@ -309,10 +309,8 @@ pub(crate) const MF_DIST: usize = 8; // 8: 向きごとの距離 ÷ 8
 pub(crate) const MF_KNIGHT: usize = 16; // 2: 桂の2方向の鮮度
 pub(crate) const MOVE_FOUL_GROUP: usize = 18;
 pub(crate) const E_CARRIED_BLOCK: usize = E_MOVE_FOUL + 2 * MOVE_FOUL_GROUP; // 1: 持ち越した遮り（1/マス数 × 鮮度）
-/// エンコーダ v11 のプレーン数（v10 + 過去の移動の反則 36枚 + 持ち越した遮り 1枚）
-pub const NUM_PLANES_V11: usize = E_CARRIED_BLOCK + 1;
-// エンコーダ v12（2026-12-25）。v11 の後ろに、過去に確かめたマスの記憶を2枚と、王手が消える見込みを2枚足す（過去のモデルに
-// 負けた対局の分析から。計測は設計 doc の v12）。
+// v11 にはさらに（2026-12-25 追加。v11 で学習を始める前だったので同じ版に入れた）、過去に確かめたマスの記憶を2枚と、王手が
+// 消える見込みを2枚足す（過去のモデルに負けた対局の分析から。計測は設計 doc の v11）。
 // - 空と確かめたマスの鮮度（`empty_fresh`）: 自分の着手が受理されたとき、直前に自駒がいたマス・盤上の移動で通り抜けたマス・
 //   着地したマス（打ちも）に相手の駒はいなかった（着地で取った駒はもういない）。最後にそう確かめてからの相手の手数で
 //   0.95^手数。いま自駒がいるマスは 1、一度も確かめていないマスは 0。その後に自駒が取られた・相手の駒がいると確定したら 0 に戻す
@@ -322,16 +320,17 @@ pub const NUM_PLANES_V11: usize = E_CARRIED_BLOCK + 1;
 // - 王手が消える見込み（`check_resolve`。王手中だけ）: 王手駒がいうるマス（171番と同じ集合）を同じ重みで平均して、
 //   1枚目は玉以外の駒がそのマスへ行けば王手が消える割合（候補のマス = 取る、候補と自玉の間 = 合駒。打ちは間だけ）、
 //   2枚目は候補が自玉の隣か桂の位置（= 合駒が効かない）にある割合を全面に放送
-// 確定占有と王手駒の候補は、マスクの版 `FACTS_MASK_V12` の推論で固定する。着手履歴・王手宣言が欠けたログでは書かない（v11 と同じ条件）
-pub(crate) const E_EMPTY_FRESH: usize = NUM_PLANES_V11; // 1: 空と確かめたマスの鮮度
+// 確定占有と王手駒の候補は、マスクの版 `FACTS_MASK_V11` の推論で固定する。着手履歴・王手宣言が欠けたログでは書かない（`move_fouls` と同じ条件）
+pub(crate) const E_EMPTY_FRESH: usize = E_CARRIED_BLOCK + 1; // 1: 空と確かめたマスの鮮度
 pub(crate) const E_SEEN_FRESH: usize = E_EMPTY_FRESH + 1; // 1: 相手の駒を最後に見たマスの鮮度
 pub(crate) const E_CHECK_RESOLVE: usize = E_SEEN_FRESH + 1; // 2: 王手が消える見込み
 pub(crate) const CR_SQUARE: usize = 0; // 玉以外の駒がそのマスへ行けば王手が消える割合
 pub(crate) const CR_CONTACT: usize = 1; // 王手駒の候補が隣か桂の位置にある割合（全面に放送）
-/// v12 の確定占有と王手駒の候補の推論に使うマスクの版（`MASK_VERSION` を渡すと、マスクを上げたときに学習済みのネットの入力が変わる）
-const FACTS_MASK_V12: u32 = 8;
-/// エンコーダ v12 のプレーン数（v11 + 空と確かめたマス 1枚 + 最後に見た相手の駒 1枚 + 王手が消える見込み 2枚）
-pub const NUM_PLANES_V12: usize = E_CHECK_RESOLVE + 2;
+/// v11 の確定占有と王手駒の候補の推論に使うマスクの版（`MASK_VERSION` を渡すと、マスクを上げたときに学習済みのネットの入力が変わる）
+const FACTS_MASK_V11: u32 = 8;
+/// エンコーダ v11 のプレーン数（v10 + 過去の移動の反則 36枚 + 持ち越した遮り 1枚 + 空と確かめたマス 1枚 +
+/// 最後に見た相手の駒 1枚 + 王手が消える見込み 2枚）
+pub const NUM_PLANES_V11: usize = E_CHECK_RESOLVE + 2;
 /// `drop_fouls` を使うネットが読まない v1 のプレーン（歩以外の打ち先 6駒種。[今の手番, 過去の手番]）。
 /// tsuitate-nn の `model.DROPPABLE_PLANES` の `drop_roles` / `past_drop_roles` と同じ
 pub const DROP_ROLE_PLANES: [[usize; 6]; 2] = {
@@ -393,7 +392,6 @@ pub fn obs_len(planes: usize) -> Option<usize> {
         NUM_PLANES_V9,
         NUM_PLANES_V10,
         NUM_PLANES_V11,
-        NUM_PLANES_V12,
     ]
     .contains(&planes)
         .then_some(planes * 81)
@@ -610,11 +608,11 @@ pub struct DeducedCache {
     tight9: Option<KingCandidatesTight>,
     /// 相手玉がいないと最後に確かめた時点（v10 の観測を書くときだけ作る）
     free: Option<FreeTracker>,
-    /// 空と確かめたマス・相手の駒を最後に見たマス（v12 の観測を書くときだけ作る）
+    /// 空と確かめたマス・相手の駒を最後に見たマス（v11 の観測を書くときだけ作る）
     squares: Option<SquareMemo>,
 }
 
-/// 空と確かめたマスと、相手の駒を最後に見たマス（v12 の `E_EMPTY_FRESH` / `E_SEEN_FRESH`）の途中状態。値はどちらも
+/// 空と確かめたマスと、相手の駒を最後に見たマス（v11 の `E_EMPTY_FRESH` / `E_SEEN_FRESH`）の途中状態。値はどちらも
 /// 「最後にそう分かった時点の相手の手数」（マスは `sq_index`）。確定した出来事だけから作る: 今の手番の反則から分かる
 /// 確定占有は手番が閉じる（自分の着手が受理される）ときに記録し、今の分は [`DeducedCache::square_memo`] が出力のときだけ重ねる
 #[derive(Clone)]
@@ -712,7 +710,7 @@ impl SquareMemo {
         for e in &events[from..] {
             log.record(e.clone());
         }
-        deduced_facts_version(&then, &log, &self.fouls, FACTS_MASK_V12).occupied
+        deduced_facts_version(&then, &log, &self.fouls, FACTS_MASK_V11).occupied
     }
 }
 
@@ -879,7 +877,7 @@ impl DeducedCache {
 }
 
 impl DeducedCache {
-    /// v12 の（`E_EMPTY_FRESH`, `E_SEEN_FRESH`）の値（`sq_index` の順）。`occupied` は今の確定占有（`FACTS_MASK_V12`）で、
+    /// v11 の（`E_EMPTY_FRESH`, `E_SEEN_FRESH`）の値（`sq_index` の順）。`occupied` は今の確定占有（`FACTS_MASK_V11`）で、
     /// 途中状態には残さず重ねるだけ。いま自駒がいるマスは空と確かめた側を 1 にする
     fn square_memo(&mut self, view: &PlayerView, log: &ObservationLog, occupied: &[Coord]) -> [[f32; 81]; 2] {
         self.advance(view.your_color, log);
@@ -928,7 +926,7 @@ const LINE_DIRS: [(i8, i8); 8] = [(0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1
 /// 相手の盤上の駒数の下界と上界）、`NUM_PLANES_V9 * 81` は v9（v8 の後ろに版 8 の推論の王手駒の候補・逃げた王手駒の候補・
 /// 締めた相手玉の候補の規則 1〜6・相手の持ち駒の合計の下界と上界）、`NUM_PLANES_V10 * 81` は v10（v9 の後ろに相手玉が
 /// いないと最後に確かめてからの鮮度・相手の直近の手の種類・締めた相手玉の候補の規則 1〜9）、`NUM_PLANES_V11 * 81` は
-/// v11（v10 の後ろに過去の移動の反則を移動元・向きごとに・持ち越した遮り）、`NUM_PLANES_V12 * 81` は v12（v11 の後ろに
+/// v11（v10 の後ろに過去の移動の反則を移動元・向きごとに・持ち越した遮り・
 /// 空と確かめたマスの鮮度・相手の駒を最後に見たマスの鮮度・王手が消える見込み）
 pub fn encode_into(
     view: &PlayerView,
@@ -961,8 +959,7 @@ pub fn encode_into_cached(
     let v8 = out.len() >= NUM_PLANES_V8 * 81;
     let v9 = out.len() >= NUM_PLANES_V9 * 81;
     let v10 = out.len() >= NUM_PLANES_V10 * 81;
-    let v11 = out.len() >= NUM_PLANES_V11 * 81;
-    let v12 = out.len() == NUM_PLANES_V12 * 81;
+    let v11 = out.len() == NUM_PLANES_V11 * 81;
     out.fill(0.0);
     let occupied = if out.len() > OBS_LEN {
         encode_deduced(view, log, foul_tried, out, cache)
@@ -1567,13 +1564,13 @@ pub fn encode_into_cached(
                 }
             }
         }
-        // 空と確かめたマス・相手の駒を最後に見たマス・王手が消える見込み（v12）。欠けたログで書かない条件は v11 と同じ
-        if v12
+        // 空と確かめたマス・相手の駒を最後に見たマス・王手が消える見込み（v11）。欠けたログで書かない条件は上と同じ
+        if v11
             && !history_broken
             && moves_contiguous(log, now)
             && check_notice_matches(log, color, view.you_in_check)
         {
-            let facts = deduced_facts_version(view, log, foul_tried, FACTS_MASK_V12);
+            let facts = deduced_facts_version(view, log, foul_tried, FACTS_MASK_V11);
             let memo = cache.square_memo(view, log, &facts.occupied);
             for file in 1..=9 {
                 for rank in 1..=9 {
@@ -2113,7 +2110,6 @@ mod tests {
         let mut elapsed_v9_cached = std::time::Duration::ZERO;
         let mut elapsed_v10_cached = std::time::Duration::ZERO;
         let mut elapsed_v11_cached = std::time::Duration::ZERO;
-        let mut elapsed_v12_cached = std::time::Duration::ZERO;
         // 使い回さない経路（`encode_planes`。`policy.rs`・`rl_search`・`review` が通る）
         let (mut elapsed_v9_fresh, mut elapsed_v10_fresh) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         let mut buf = vec![0.0; OBS_LEN];
@@ -2125,7 +2121,6 @@ mod tests {
         let mut buf_v9 = vec![0.0; NUM_PLANES_V9 * 81];
         let mut buf_v10 = vec![0.0; NUM_PLANES_V10 * 81];
         let mut buf_v11 = vec![0.0; NUM_PLANES_V11 * 81];
-        let mut buf_v12 = vec![0.0; NUM_PLANES_V12 * 81];
         for game in 0..20 {
             let mut referee = Referee::new();
             let mut caches = [DeducedCache::default(), DeducedCache::default()];
@@ -2136,7 +2131,6 @@ mod tests {
             let mut caches_v9 = [DeducedCache::default(), DeducedCache::default()];
             let mut caches_v10 = [DeducedCache::default(), DeducedCache::default()];
             let mut caches_v11 = [DeducedCache::default(), DeducedCache::default()];
-            let mut caches_v12 = [DeducedCache::default(), DeducedCache::default()];
             loop {
                 let side = referee.to_move();
                 let view = referee.view(side, [0, 0], game);
@@ -2179,10 +2173,6 @@ mod tests {
                 let t = std::time::Instant::now();
                 encode_into_cached(&view, referee.log(side), referee.foul_tried(side), &mut buf_v11, cache);
                 elapsed_v11_cached += t.elapsed();
-                let cache = &mut caches_v12[(side == Color::Gote) as usize];
-                let t = std::time::Instant::now();
-                encode_into_cached(&view, referee.log(side), referee.foul_tried(side), &mut buf_v12, cache);
-                elapsed_v12_cached += t.elapsed();
                 let t = std::time::Instant::now();
                 std::hint::black_box(encode_planes(NUM_PLANES_V9, &view, referee.log(side), referee.foul_tried(side)));
                 elapsed_v9_fresh += t.elapsed();
@@ -2203,7 +2193,7 @@ mod tests {
         println!(
             "{n} 決定点、v1 のエンコード＋マスク 平均 {:.1}µs/決定点、v2 のエンコード 平均 {:.1}µs/決定点\
              （途中状態を使い回すと {:.1}µs/決定点。v5 は使い回して {:.1}µs/決定点、v6 は {:.1}µs/決定点、v7 は {:.1}µs/決定点、\
-             v8 は {:.1}µs/決定点、v9 は {:.1}µs/決定点、v10 は {:.1}µs/決定点、v11 は {:.1}µs/決定点、v12 は {:.1}µs/決定点。使い回さないと v9 {:.1}µs・v10 {:.1}µs）",
+             v8 は {:.1}µs/決定点、v9 は {:.1}µs/決定点、v10 は {:.1}µs/決定点、v11 は {:.1}µs/決定点。使い回さないと v9 {:.1}µs・v10 {:.1}µs）",
             elapsed.as_secs_f64() * 1e6 / n as f64,
             elapsed_v2.as_secs_f64() * 1e6 / n as f64,
             elapsed_v2_cached.as_secs_f64() * 1e6 / n as f64,
@@ -2214,7 +2204,6 @@ mod tests {
             elapsed_v9_cached.as_secs_f64() * 1e6 / n as f64,
             elapsed_v10_cached.as_secs_f64() * 1e6 / n as f64,
             elapsed_v11_cached.as_secs_f64() * 1e6 / n as f64,
-            elapsed_v12_cached.as_secs_f64() * 1e6 / n as f64,
             elapsed_v9_fresh.as_secs_f64() * 1e6 / n as f64,
             elapsed_v10_fresh.as_secs_f64() * 1e6 / n as f64
         );
@@ -3125,7 +3114,7 @@ mod tests {
         assert!(run("8h2b", &[("2g2f", None), ("8h6f", None)]).is_empty());
     }
 
-    /// 履歴が欠けたログ（空ログ・相手の手の欠け・王手宣言だけの欠け）では、v11 の 37枚は全部 0。欠けていないログでは書く
+    /// 履歴が欠けたログ（空ログ・相手の手の欠け・王手宣言だけの欠け）では、v11 で足したプレーンは全部 0。欠けていないログでは書く
     #[test]
     fn v11は欠けたログでは書かない() {
         let mut referee = Referee::new();
@@ -3159,16 +3148,16 @@ mod tests {
         }
     }
 
-    /// v12: 前半は v11 と同じで、途中状態を使い回しても（どちらの席も、手番でないときも毎回書く）使い回さなくても同じ。
+    /// v11 の確かめたマスの記憶と王手が消える見込み: 途中状態を使い回しても（どちらの席も、手番でないときも毎回書く）使い回さなくても同じ。
     /// 真の盤と照合する: 今の相手の手番が挟まっていない「空」（値 1 のマス）に相手の駒はいない・「見た」が 1 のマスには
     /// 相手の駒がいる・同じマスが両方に載ることはない。両方の鮮度は、審判の側で手番ごとに記録し直したものと一致する。
     /// 王手が消える見込みは、王手駒の候補の集合から仮説ごとに数え直したものと一致し、王手を消す合法手の移動先では 0 にならない
     /// debug では重いので外し、CI の release のステップ（test.yml）で回す
     #[test]
     #[cfg_attr(debug_assertions, ignore)]
-    fn v12の足したプレーンは真の盤面と矛盾しない() {
+    fn v11の確かめたマスと王手が消える見込みは真の盤面と矛盾しない() {
         let mut rng = StdRng::seed_from_u64(43);
-        let (mut v11, mut cached) = (vec![0.0; NUM_PLANES_V11 * 81], vec![0.0; NUM_PLANES_V12 * 81]);
+        let mut cached = vec![0.0; NUM_PLANES_V11 * 81];
         let all = || (0..81).map(|i| Coord { file: (i % 9 + 1) as i8, rank: (i / 9 + 1) as i8 });
         let (mut old_empty, mut old_seen, mut foul_seen, mut checks, mut resolving) = (0, 0, 0, 0, 0);
         for game in 0..12 {
@@ -3187,9 +3176,7 @@ mod tests {
                     let (log, tried) = (referee.log(s), referee.foul_tried(s));
                     encode_into_cached(&view, log, tried, &mut cached, &mut caches[me]);
                     if view.move_number % 8 == 0 {
-                        encode_into(&view, log, tried, &mut v11);
-                        assert_eq!(&cached[..NUM_PLANES_V11 * 81], &v11[..], "v12 の前半は v11 と同じ");
-                        assert_eq!(cached, encode_planes(NUM_PLANES_V12, &view, log, tried), "途中状態の使い回し");
+                        assert_eq!(cached, encode_planes(NUM_PLANES_V11, &view, log, tried), "途中状態の使い回し");
                     }
                     let facts = deduced_facts_version(&view, log, tried, 8);
                     let at = |pl: usize, c: Coord| cached[pl * 81 + square_index(normalize(c, s))];
@@ -3293,9 +3280,9 @@ mod tests {
         assert!(old_empty > 0 && old_seen > 0 && foul_seen > 0 && checks > 0 && resolving > 0, "検査が空振りしている");
     }
 
-    /// 履歴が欠けたログでは、v12 の 4枚は全部 0。欠けていないログでは書く（角が 3七の歩を取って成り、5九玉に王手）
+    /// 履歴が欠けたログでは、v11 の確かめたマスの記憶と王手が消える見込みの 4枚は全部 0。欠けていないログでは書く（角が 3七の歩を取って成り、5九玉に王手）
     #[test]
-    fn v12は欠けたログでは書かない() {
+    fn v11の記憶は欠けたログでは書かない() {
         let mut referee = Referee::new();
         let side = Color::Sente;
         for usi in ["7g7f", "3c3d", "2g2f", "2b5e", "1g1f", "5e3g+"] {
@@ -3304,7 +3291,7 @@ mod tests {
         let view = referee.view(side, [0, 0], 0);
         assert!(view.you_in_check);
         let full = referee.log(side);
-        let obs = |log: &ObservationLog| encode_planes(NUM_PLANES_V12, &view, log, &HashSet::new());
+        let obs = |log: &ObservationLog| encode_planes(NUM_PLANES_V11, &view, log, &HashSet::new());
         let base = obs(full);
         for k in [E_EMPTY_FRESH, E_SEEN_FRESH] {
             assert!(plane(&base, k).iter().any(|&v| v != 0.0), "{k}番");
@@ -3330,7 +3317,7 @@ mod tests {
             ("王手宣言だけの欠け", cut(&|e| matches!(e, Observation::Check { .. }))),
         ] {
             assert!(log.events().len() < full.events().len(), "{name}: 欠けさせたはず");
-            assert!(obs(&log)[NUM_PLANES_V11 * 81..].iter().all(|&v| v == 0.0), "{name}");
+            assert!(obs(&log)[E_EMPTY_FRESH * 81..].iter().all(|&v| v == 0.0), "{name}");
         }
     }
 

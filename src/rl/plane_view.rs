@@ -14,7 +14,7 @@ use crate::protocol::PlayerView;
 use crate::rl::action::{index_square, normalize};
 use crate::rl::encode::{
     self as e, HISTORY_MOVES, NUM_PLANES, NUM_PLANES_DEDUCED, NUM_PLANES_V3, NUM_PLANES_V4, NUM_PLANES_V5, NUM_PLANES_V6,
-    NUM_PLANES_V7, NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10, NUM_PLANES_V11, NUM_PLANES_V12,
+    NUM_PLANES_V7, NUM_PLANES_V8, NUM_PLANES_V9, NUM_PLANES_V10, NUM_PLANES_V11,
 };
 use crate::selfplay::{MAX_FOULS, MAX_PLIES};
 
@@ -32,7 +32,7 @@ pub struct PlaneView {
     /// 組の見出し
     pub group: &'static str,
     pub label: String,
-    /// 足したエンコーダの版（"v1"〜"v12"）
+    /// 足したエンコーダの版（"v1"〜"v11"）
     pub version: &'static str,
     /// 全面に同じ値を入れるプレーンなら、その値
     pub scalar: Option<f32>,
@@ -250,8 +250,7 @@ fn version_of(index: usize) -> &'static str {
         i if i < NUM_PLANES_V8 => "v8",
         i if i < NUM_PLANES_V9 => "v9",
         i if i < NUM_PLANES_V10 => "v10",
-        i if i < NUM_PLANES_V11 => "v11",
-        _ => "v12",
+        _ => "v11",
     }
 }
 
@@ -277,10 +276,10 @@ fn note_of(unit: Unit, v: f32) -> Option<String> {
     }
 }
 
-/// `view` の側の観測から作った入力（エンコーダ v12 の全プレーン）を、表示する順に返す
+/// `view` の側の観測から作った入力（エンコーダ v11 の全プレーン）を、表示する順に返す
 pub fn plane_views(view: &PlayerView, log: &ObservationLog, foul_tried: &HashSet<String>) -> Vec<PlaneView> {
     let color = view.your_color;
-    let buf = e::encode_planes(NUM_PLANES_V12, view, log, foul_tried);
+    let buf = e::encode_planes(NUM_PLANES_V11, view, log, foul_tried);
     // マス番号（正規化済み）→ 実際のマス。`normalize` は自分自身が逆変換
     let square = |i: usize| make_usi_square(normalize(index_square(i), color));
     layout()
@@ -323,7 +322,7 @@ mod tests {
     fn 見出しは全部のプレーンをちょうど1回ずつ覆う() {
         let mut seen: Vec<usize> = layout().iter().map(|s| s.index).collect();
         seen.sort();
-        assert_eq!(seen, (0..NUM_PLANES_V12).collect::<Vec<_>>());
+        assert_eq!(seen, (0..NUM_PLANES_V11).collect::<Vec<_>>());
         // 版の境目は v3 以降の組の並びと合う
         for (name, start, n) in EXTRA_PLANE_GROUPS {
             let want = match name {
@@ -334,8 +333,7 @@ mod tests {
                 "drop_fouls" | "king_tight4" | "home_knights" | "opp_board" => "v8",
                 "checkers8" | "checker_memo8" | "king_tight6" | "hand_total" => "v9",
                 "king_free" | "opp_seq" | "king_tight9" => "v10",
-                "move_fouls" | "carried_block" => "v11",
-                "empty_fresh" | "seen_fresh" | "check_resolve" => "v12",
+                "move_fouls" | "carried_block" | "empty_fresh" | "seen_fresh" | "check_resolve" => "v11",
                 _ => "v6",
             };
             for i in start..start + n {
@@ -359,7 +357,7 @@ mod tests {
             for me in [Color::Sente, Color::Gote] {
                 let view = make_view(&rep.pos, me, &rep.fouls);
                 let log = &rep.logs[side_idx(me)];
-                let buf = e::encode_planes(NUM_PLANES_V12, &view, log, &none);
+                let buf = e::encode_planes(NUM_PLANES_V11, &view, log, &none);
                 for spec in &specs {
                     let plane = &buf[spec.index * 81..(spec.index + 1) * 81];
                     if !matches!(spec.unit, Unit::Board) {
@@ -372,7 +370,7 @@ mod tests {
                     }
                 }
                 let views = plane_views(&view, log, &none);
-                assert_eq!(views.len(), NUM_PLANES_V12);
+                assert_eq!(views.len(), NUM_PLANES_V11);
                 let at = |index: usize| views.iter().find(|v| v.index == Some(index)).unwrap();
                 // 自玉のプレーンは自玉のマス1つだけ
                 let king_role = e::ROLES.iter().position(|r| *r == Role::King).unwrap();
