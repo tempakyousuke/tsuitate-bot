@@ -376,6 +376,10 @@ python rnad/opening_eval.py robust --cand a.bin [--ref b.bin] --book ~/Develop/t
         手順前後を同じ形として除いているので、手の順を変えても重ならない。ほかのラインの途中までと同じ手順の
         ライン（129本。組み替え前は 158本）は、方策に渡す時点が違う別の定跡としてまとめていない
       - 本数も並びも精査版と同じなので、**添字は精査版と一致する**（`cargo test 学習用の定跡ファイル` が検査）
+      - **組み替え前後の勝率**（2026-12-25、`line_eval`、run 51752372998 / 51752375926）: 手順が変わる 354本を同じ seed で
+        12局ずつ（ライン側 rl_distill9_v1、相手は第2版の定跡を内蔵した rl_distill9_v1）。前 50.5%・後 50.8%、ラインごとの
+        ペア差 +0.35pt ±1.35、定跡全体（全ライン同じ確率）では **+0.14pt ±0.53** = 差は見えない。
+        学習に使ったときの効果は測っていない
 - arena（Rust の `bin/arena`）には 2026-11-01 に序盤の強制を入れた（`ARENA_OPEN_BOOK` / `ARENA_OPEN_P` /
   `ARENA_OPEN_LEN`。`selfplay::forced_book_from_env` と `rl::forced::ForcedOpening`。止め方は env と同じで、
   重みは系統ごとに同じ確率）。**用途は問題の採掘の局面の多様化だけ**（mine-tsume.yml / mine-escape.yml）。
