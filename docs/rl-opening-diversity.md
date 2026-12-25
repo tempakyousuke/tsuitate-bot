@@ -357,6 +357,17 @@ python rnad/opening_eval.py robust --cand a.bin [--ref b.bin] --book ~/Develop/t
       **添字は先頭から詰まり、第1版・第2版・第3版の添字とは合わない**。閾値はユーザーが帯ごとにラインを目で見て決めた
       （48% 未満は全部除いてよい・49% は高すぎる → 48.5%）。変えるなら `filter_by_value.py` を回し直す。
       弾いたラインの一覧はファイルにしていない（第3版と精査版の差で出せる。予想勝率つきの表は `filter_by_value.py --report`）
+    - **`rl_openings_v3_filtered_reordered.json`**（2026-12-25）: 精査版 902本の手順を `scripts/openings/reorder_lines.py` で
+      組み替えたもの。`reorder_lines.py rl_openings_v3_filtered.json --out rl_openings_v3_filtered_reordered.json [--report <表.md>]`
+      - 相手の初期配置に触れる手（3段目の歩を取る手など）の手前で切ってファイルにも残さない（23本）。実行時には
+        もともと `quiet_prefix` が切っていたので、これだけでは指す手は変わらない
+      - 行き先が 1〜5段目の手を後回しにし、6〜9段目の手を先に指す。指し終えた形と同じ駒の手の順は変えない。
+        **指す手順が変わるのは 354本**。前へ出る手が先でないと指せない手（飛車が 2六へ出るには 2五歩が先、など）の
+        ために要る前進だけは先に指すので、177本では前へ出る手の後ろに 6段目以内の手が残る（組み替え前は 375本）
+      - 指し終えた形と手数が同じになったラインは1本にまとめる作りだが、**該当は 0本**。`select_lines.py` が
+        手順前後を同じ形として除いているので、手の順を変えても重ならない。ほかのラインの途中までと同じ手順の
+        ライン（129本。組み替え前は 158本）は、方策に渡す時点が違う別の定跡としてまとめていない
+      - 本数も並びも精査版と同じなので、**添字は精査版と一致する**（`cargo test 学習用の定跡ファイル` が検査）
 - arena（Rust の `bin/arena`）には 2026-11-01 に序盤の強制を入れた（`ARENA_OPEN_BOOK` / `ARENA_OPEN_P` /
   `ARENA_OPEN_LEN`。`selfplay::forced_book_from_env` と `rl::forced::ForcedOpening`。止め方は env と同じで、
   重みは系統ごとに同じ確率）。**用途は問題の採掘の局面の多様化だけ**（mine-tsume.yml / mine-escape.yml）。

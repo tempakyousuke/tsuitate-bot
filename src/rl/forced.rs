@@ -942,6 +942,26 @@ mod tests {
         assert!(f.iter().all(|l| rest.any(|x| x == l)), "精査版は第3版からラインを除いただけのはず（並びは同じ）");
     }
 
+    /// `rl_openings_v3_filtered_reordered.json`（2026-12-25）は精査版の手順を `scripts/openings/reorder_lines.py` で
+    /// 組み替えたもの。添字ごとに、指す手の集まり（接触の手前まで）は精査版と同じで、順だけが違う
+    #[test]
+    fn 学習用の定跡ファイルの第3版の組み替え版は精査版と手の順だけが違う() {
+        let (name, json) =
+            ("rl_openings_v3_filtered_reordered.json", include_str!("../../rl_openings_v3_filtered_reordered.json"));
+        check_training_book(name, json);
+        let before =
+            book_lines("rl_openings_v3_filtered.json", include_str!("../../rl_openings_v3_filtered.json"));
+        let after = book_lines(name, json);
+        assert_eq!(before.len(), after.len());
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(&quiet_prefix(a).unwrap(), a, "ライン {i}: 相手の初期配置に触れる手が残っている");
+            let (mut b, mut a) = (quiet_prefix(b).unwrap(), a.clone());
+            b.sort();
+            a.sort();
+            assert_eq!(b, a, "ライン {i}: 指す手が精査版と違う");
+        }
+    }
+
     fn check_training_book(name: &str, json: &str) {
         let lines = book_lines(name, json);
         assert!(!lines.is_empty());
