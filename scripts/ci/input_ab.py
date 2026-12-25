@@ -52,6 +52,8 @@ DEFAULTS = {
     "horizons": 4,          # 比べる時点の数（共通の書き出しから等間隔に選ぶ。最後は必ず入る）
     "refs": "heuristic rl_v15",  # 基準の相手（絶対的な強さの目安。スペース区切りの戦略名）
     "nn_ref": "main",       # tsuitate-nn の ref
+    "cross_shards": 4,      # 1つの時点の総当たりを何ランナーに分けるか（1ランナー 5時間の上限に収める）
+    "train_run": "",        # 学習を飛ばして、この実行ID の Input A/B の重みで対局と集計だけを回す（空 = 学習から）
 }
 JOBS_PER_RUNNER = 4
 ARM_NAME = re.compile(r"[A-Za-z0-9]+\Z")
@@ -94,10 +96,14 @@ def cmd_plan(args):
         if cfg[k] not in names:
             raise SystemExit(f"{k} の '{cfg[k]}' が腕（{names}）に無い")
     limits = {"seeds": (2, 32), "steps": (1, 100000), "stages": (1, 3), "stage_minutes": (1, 330),
-              "export_every": (1, cfg["steps"]), "games": (2, 1000), "horizons": (1, 8)}
+              "export_every": (1, cfg["steps"]), "games": (2, 1000), "horizons": (1, 8),
+              "cross_shards": (1, 20)}
     for k, (lo, hi) in limits.items():
         if not lo <= cfg[k] <= hi:
             raise SystemExit(f"{k} は {lo}〜{hi}（{cfg[k]}）")
+    cfg["train_run"] = str(cfg["train_run"])
+    if cfg["train_run"] and not cfg["train_run"].isdigit():
+        raise SystemExit(f"train_run は実行ID の数字（{cfg['train_run']}）")
     if cfg["games"] % 2:
         raise SystemExit("games は偶数（先後を半分ずつ）")
     seeds = list(range(1, cfg["seeds"] + 1))
@@ -110,7 +116,8 @@ def cmd_plan(args):
     out = {"skip": "false", "shards": json.dumps(shards), "arms": ",".join(arms),
            "extra_arms": json.dumps(extra, ensure_ascii=False), "seeds": ",".join(map(str, seeds)),
            **{k: cfg[k] for k in ("control", "treat", "steps", "stages", "stage_minutes", "export_every", "games",
-                                  "horizons", "refs", "nn_ref")}}
+                                  "horizons", "refs", "nn_ref", "train_run")},
+           "cross_ids": json.dumps([f"{i}/{cfg['cross_shards']}" for i in range(cfg["cross_shards"])])}
     for k, v in out.items():
         if "\n" in str(v):
             raise SystemExit(f"{k} に改行がある")
@@ -202,7 +209,16 @@ def strategy_name(path: pathlib.Path) -> str:
     return f"open:book:rl_policy:{path.resolve()}"
 
 
+def parse_shard(spec: str):
+    """'i/n' → (i, n)（0 ≤ i < n）"""
+    i, sep, n = spec.partition("/")
+    if not (sep and i.isdigit() and n.isdigit() and int(i) < int(n)):
+        raise SystemExit(f"--shard {spec} は 'i/n'（0 ≤ i < n）")
+    return int(i), int(n)
+
+
 def cmd_crossplay(args):
+    shard, shards = parse_shard(args.shard)
     root = pathlib.Path(args.root)
     nets = [(f"{arm}_s{seed}", d / f"current_{args.step}.bin") for arm, seed, d in runs_in(root)]
     nets = [(name, p) for name, p in nets if p.exists()]
@@ -215,8 +231,10 @@ def cmd_crossplay(args):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".one.jsonl")
     rows = []
+    pair = itertools.count()
     for i, (name, path) in enumerate(nets):
-        opponents = [strategy_name(p) for _, p in nets[i + 1:]] + refs
+        # 対に通し番号を振って分担を決める（相手の一部だけになっても、対ごとの局数は変わらない）
+        opponents = [o for o in [strategy_name(p) for _, p in nets[i + 1:]] + refs if next(pair) % shards == shard]
         if not opponents:
             continue
         env = dict(os.environ, ARENA_JSON=str(tmp), ARENA_MATCH_SEED=str(args.match_seed + args.step))
@@ -319,6 +337,10 @@ def cmd_table(args):
         arms = sorted({arm_of(n) for n in names})
         by_arm = {a: [n for n in names if arm_of(n) == a] for a in arms}
         games = rs[0]["games"]
+        missing = len(names) * (len(names) - 1) // 2 - len({frozenset((r["a"], r["b"])) for r in rs
+                                                            if not r["b"].startswith("ref:")})
+        if missing:
+            out.append(f"**注意: {step} 更新は {missing} 対の対局が欠けている（総当たりの一部が落ちた）。判定に使わないこと**\n")
         out.append(f"### {step} 更新（1更新 64局 = 通算 {step * 64:,} 局。1対 {games} 局）\n")
         out.append("行の腕の、列の腕への勝率（seed の組の平均。かっこ内は seed を取り直したときの 95% の幅）。"
                    "対角は同じ入力の seed どうし。\n")
@@ -425,6 +447,7 @@ def main():
     c.add_argument("--arena", required=True, help="arena のバイナリ")
     c.add_argument("--out", required=True)
     c.add_argument("--refs", default="", help="基準の相手（スペース区切りの戦略名。絶対的な強さの目安）")
+    c.add_argument("--shard", default="0/1", help="対を n 個に分けたうちの i 番目だけを回す（'i/n'）")
     c.add_argument("--match-seed", type=int, default=20261122)
     c.set_defaults(func=cmd_crossplay)
     t = sub.add_parser("table", help="表と判定")

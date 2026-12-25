@@ -47,6 +47,8 @@ gh workflow run input-ab.yml --ref <ブランチ> -f arms="v4 v5" -f control=v4 
 | `stages` / `stage_minutes` | 2 / 290 | 学習のジョブを何段つなぐか（1〜3）と、1段の時間。GitHub のジョブは 6時間までなので、届かなければ次の段が checkpoint から続ける |
 | `export_every` | 100 | 重みを書き出す間隔（比べられる時点の刻み） |
 | `games` | 100 | 総当たりの 1対の局数 |
+| `cross_shards` | 4 | 1つの時点の総当たりを分けるランナーの数（1台 5時間まで。36本 × 100局を1台で回すと時間切れになった、2026-12-25） |
+| `train_run` | 空 | 前の実行ID。学習を飛ばし、その重みで対局と集計だけを回す（`arms`・`seeds`・`nn_ref` は元の実行と同じにする） |
 | `horizons` | 4 | 比べる時点の数（全部の run に共通の書き出しから等間隔。最後は必ず入る） |
 | `refs` | `heuristic rl_v15` | 基準の相手（絶対的な強さの目安） |
 | `nn_ref` | `main` | tsuitate-nn の ref（新しい組のフラグが main に無ければそのブランチ） |
