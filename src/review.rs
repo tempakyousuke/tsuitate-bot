@@ -96,6 +96,7 @@ macro_rules! frozen_review_net {
     };
 }
 
+frozen_review_net!(Distill10V1, rl_distill10_v1, "rl_distill10_v1.bin");
 frozen_review_net!(Distill9V1, rl_distill9_v1, "rl_distill9_v1.bin");
 frozen_review_net!(Distill8V2, rl_distill8_v2, "rl_distill8_v2.bin");
 frozen_review_net!(Distill8V1, rl_distill8_v1, "rl_distill8_v1.bin");
@@ -130,11 +131,12 @@ impl ReviewNet for CurrentNet {
 
 /// 既定のネット（最新の凍結版）。本番の形勢判断はこれを使う（env は入れていない）ので、
 /// 差し替える版を凍結する PR でここと上の登録・`load_net` を一緒に書き換える
-pub const DEFAULT_NET: &str = "rl_distill9_v1";
+pub const DEFAULT_NET: &str = "rl_distill10_v1";
 
-/// ネットを名前で読む: 凍結版の名前（`rl_distill9_v1` / `rl_distill8_v2` / `rl_distill8_v1` / `rl_scratch7w_v4`）か `rl_policy:<パス>`
+/// ネットを名前で読む: 凍結版の名前（`rl_distill10_v1` / `rl_distill9_v1` / `rl_distill8_v2` / `rl_distill8_v1` / `rl_scratch7w_v4`）か `rl_policy:<パス>`
 pub fn load_net(name: &str) -> Result<Box<dyn ReviewNet>, String> {
     match name {
+        "rl_distill10_v1" => Ok(Box::new(Distill10V1::load()?)),
         "rl_distill9_v1" => Ok(Box::new(Distill9V1::load()?)),
         "rl_distill8_v2" => Ok(Box::new(Distill8V2::load()?)),
         "rl_distill8_v1" => Ok(Box::new(Distill8V1::load()?)),
