@@ -109,3 +109,7 @@ jobs:
       # `#[cfg_attr(debug_assertions, ignore)]`）。上のステップのビルドを使い回す
       - name: Encoder v11 truth check (release)
         run: cargo test --release --locked --lib v11の足したプレーンは真の盤面と矛盾しない
+
+      # 同じく v11 の後から足した分（空と確かめたマス・最後に見た相手の駒・王手が消える見込み）
+      - name: Encoder v11 memory and check-resolve truth check (release)
+        run: cargo test --release --locked --lib v11の確かめたマスと王手が消える見込みは真の盤面と矛盾しない

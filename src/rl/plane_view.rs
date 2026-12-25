@@ -146,6 +146,10 @@ fn layout() -> Vec<Spec> {
     }
     add(e::E_CARRIED_BLOCK, G_FOUL, "持ち越した遮り: 過去の飛び駒の反則の間のマス（1/マス数×鮮度）".into(), Unit::Board);
     // 王手と確定事実
+    add(e::E_EMPTY_FRESH, G_FACT, "相手の駒がいないと最後に確かめてからの鮮度（自駒がいた・通った・着地した）".into(), Unit::Board);
+    add(e::E_SEEN_FRESH, G_FACT, "相手の駒を最後に見てからの鮮度（取られたマス・反則から確定したマス）".into(), Unit::Board);
+    add(e::E_CHECK_RESOLVE + e::CR_SQUARE, G_FACT, "玉以外の駒がそのマスへ行けば王手が消える割合".into(), Unit::Board);
+    add(e::E_CHECK_RESOLVE + e::CR_CONTACT, G_STATE, "王手駒の候補が隣か桂の位置にある割合".into(), Unit::Raw);
     add(e::P_CHECKED_KING, G_FACT, "王手されたときの自玉の位置（鮮度）".into(), Unit::Board);
     add(e::P_GAVE_CHECK, G_FACT, "王手をかけた手の移動先（鮮度）".into(), Unit::Board);
     add(e::D_OCC, G_FACT, "相手の駒がいると確定したマス".into(), Unit::Board);
@@ -329,7 +333,7 @@ mod tests {
                 "drop_fouls" | "king_tight4" | "home_knights" | "opp_board" => "v8",
                 "checkers8" | "checker_memo8" | "king_tight6" | "hand_total" => "v9",
                 "king_free" | "opp_seq" | "king_tight9" => "v10",
-                "move_fouls" | "carried_block" => "v11",
+                "move_fouls" | "carried_block" | "empty_fresh" | "seen_fresh" | "check_resolve" => "v11",
                 _ => "v6",
             };
             for i in start..start + n {
